@@ -46,7 +46,8 @@ from access_safety import (
 
 app = df.DFApp(http_auth_level=func.AuthLevel.FUNCTION)
 ADMIN_OWNER_ENTITY_NAME = "admin_entitlement_owner"
-LIFECYCLE_ORCHESTRATOR = "access_lifecycle_orchestrator_v2"
+LEGACY_LIFECYCLE_ORCHESTRATOR = "access_lifecycle_orchestrator_v2"
+LIFECYCLE_ORCHESTRATOR = "access_lifecycle_orchestrator_v3"
 
 
 def _same_admin_owner(state: object, requested: dict) -> bool:
@@ -291,13 +292,34 @@ def _authorize_lifecycle_input(value) -> dict:
             'workflow_id': 'nightly-backup', 'requested_by': BACKUP_TIMER_REQUEST_SOURCE, 'api_version': 2}
 
 
+def _stamp_admission(request):
+    # This runs only in the trusted HTTP/timer trigger. The wire contract is
+    # unchanged. Never accept a deadline supplied by a caller.
+    admitted = _authorize_lifecycle_input({**request, "api_version": 2})
+    started = datetime.now(timezone.utc)
+    expires = started + timedelta(minutes=admitted["duration_minutes"])
+    return {**admitted, "admitted_at": started.isoformat(), "expires_at": expires.isoformat()}
+
+
+def _checked_deadline(admission, duration, now):
+    try:
+        started = datetime.fromisoformat(admission["admitted_at"])
+        expires = datetime.fromisoformat(admission["expires_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GrantDeadlineError("Missing or invalid admission deadline") from exc
+    if (started.tzinfo is None or expires.tzinfo is None or started > now
+            or expires - started != timedelta(minutes=duration) or expires <= now):
+        raise GrantDeadlineError("Invalid or expired admission window")
+    return expires.astimezone(timezone.utc)
+
+
 def _status_projection(instance_id, record: dict, admitted: dict) -> dict:
     runtime_status = record.get('runtimeStatus')
     if runtime_status not in {'Running', 'Pending', 'Completed', 'Failed', 'Canceled', 'Terminated', 'Suspended', 'ContinuedAsNew'}:
         raise ValueError('Invalid lifecycle runtime status')
     raw_custom = record.get('customStatus')
     raw_custom = raw_custom if isinstance(raw_custom, dict) else {}
-    allowed = {'granting', 'active', 'revoking', 'revoked', 'compensating', 'ownership_lost', 'ownership_unverified'}
+    allowed = {'revocation_failed', 'granting', 'active', 'revoking', 'revoked', 'compensating', 'ownership_lost', 'ownership_unverified'}
     phase = raw_custom.get('status')
     custom = {'status': phase if isinstance(phase, str) and phase in allowed else 'pending'}
     expiry = raw_custom.get('expires_at')
@@ -342,7 +364,7 @@ async def access_status(req: func.HttpRequest, client) -> func.HttpResponse:
         if not status:
             return _json_response({'error': 'Lifecycle is not available'}, 404)
         record = status.to_json()
-        if record.get('name') != LIFECYCLE_ORCHESTRATOR or record.get('instanceId') != instance_id:
+        if record.get('name') not in {LIFECYCLE_ORCHESTRATOR, LEGACY_LIFECYCLE_ORCHESTRATOR} or record.get('instanceId') != instance_id:
             return _json_response({'error': 'Lifecycle is outside this status API'}, 403)
         admitted = _authorize_lifecycle_input(record.get('input'))
         return _json_response(_status_projection(instance_id, record, admitted), 200)
@@ -360,10 +382,10 @@ async def _log_failed_access_event(error: Exception, **event_fields) -> None:
         await log_access_event(
             **event_fields,
             result="Failed",
-            error_message=str(error),
+            error_message=type(error).__name__,
         )
     except Exception:
-        logging.exception("Failed to record the custom audit failure row")
+        logging.error("Failed to record the custom audit failure row")
 
 
 async def _start_access_lifecycle(req, client, client_input: dict) -> func.HttpResponse:
@@ -371,7 +393,7 @@ async def _start_access_lifecycle(req, client, client_input: dict) -> func.HttpR
 
     try:
         require_audit_configuration()
-        client_input = _authorize_lifecycle_input({**client_input, 'api_version': 2})
+        client_input = _stamp_admission(client_input)
         origin = status_origin(
             os.environ.get('WEBSITE_HOSTNAME', ''), getattr(req, 'url', ''),
             development=os.environ.get('AZURE_FUNCTIONS_ENVIRONMENT') == 'Development',
@@ -379,7 +401,7 @@ async def _start_access_lifecycle(req, client, client_input: dict) -> func.HttpR
     except (PermissionError, RequestValidationError):
         return _json_response({'error': 'Lifecycle request is not authorized'}, 403)
     except Exception as exc:
-        logging.error("Lifecycle admission configuration is not ready: %s", exc)
+        logging.error("Lifecycle admission configuration is not ready: %s", type(exc).__name__)
         return _json_response(
             {"error": "Audit logging or lifecycle admission configuration is not ready; no access was granted"},
             503,
@@ -391,7 +413,7 @@ async def _start_access_lifecycle(req, client, client_input: dict) -> func.HttpR
             client_input=client_input,
         )
     except Exception as exc:
-        logging.error("Unable to start access lifecycle orchestration: %s", exc)
+        logging.error("Unable to start access lifecycle orchestration: %s", type(exc).__name__)
         return _json_response(
             {"error": "Lifecycle admission outcome could not be confirmed; inspect operator history and entitlements before retrying"},
             503,
@@ -593,7 +615,7 @@ async def backup_job_access_grant(timer: func.TimerRequest, client):
             )
             grants.append(request)
 
-        client_input = _authorize_lifecycle_input({
+        client_input = _stamp_admission({
                 "access_type": "nhi_bundle",
                 "duration_minutes": duration,
                 "workflow_id": "nightly-backup",
@@ -615,7 +637,7 @@ async def backup_job_access_grant(timer: func.TimerRequest, client):
     except Exception as exc:
         # No grant API is called in this trigger. A scheduling failure therefore
         # cannot leave partial backup privilege behind.
-        logging.error("Backup access lifecycle could not be started: %s", exc)
+        logging.error("Backup access lifecycle could not be started: %s", type(exc).__name__)
         raise
 
 
@@ -641,7 +663,47 @@ def access_lifecycle_orchestrator_v2(context: df.DurableOrchestrationContext):
     return (yield from _access_lifecycle_saga(context, admitted))
 
 
-def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: dict):
+@app.orchestration_trigger(context_name='context')
+def access_lifecycle_orchestrator_v3(context: df.DurableOrchestrationContext):
+    # Use only history-backed clocks in orchestrators. Keep the v2 entry
+    # point and its schedule intact for existing instances and revocations.
+    request = context.get_input()
+    admitted = yield context.call_activity_with_retry(
+        'authorize_access_lifecycle_activity', df.RetryOptions(5000, 5), request
+    )
+    if not isinstance(admitted, dict) or admitted.get('api_version') != 2:
+        raise PermissionError('Authorization activity did not return a valid admission')
+    expiry = _checked_deadline(request, admitted['duration_minutes'], context.current_utc_datetime)
+    return (yield from _access_lifecycle_saga(context, admitted, fixed_expiry=expiry))
+
+
+def _revoke_with_backoff(context, entries, retry_options, expiry, owner_entity, owner_payload):
+    # Each entry contains only the deterministic entitlement owned by this
+    # instance. Never broaden a failed operation to a principal-wide sweep.
+    for delay in (0, 60, 300, 900):
+        if delay:
+            yield context.create_timer(context.current_utc_datetime + timedelta(seconds=delay))
+            if owner_entity is not None:
+                try:
+                    proof = yield context.call_entity(owner_entity, "verify", owner_payload)
+                except Exception:
+                    context.set_custom_status({"status": "ownership_unverified", "expires_at": expiry})
+                    raise RuntimeError("Cannot confirm membership ownership before retry") from None
+                if (not isinstance(proof, dict) or proof.get("owned") is not True
+                        or proof.get("owner") != context.instance_id):
+                    context.set_custom_status({"status": "ownership_lost", "expires_at": expiry})
+                    raise RuntimeError("Membership ownership changed before retry")
+        try:
+            tasks = [context.call_activity_with_retry(name, retry_options, data) for name, data in entries]
+            return (yield context.task_all(tasks))
+        except Exception:
+            if delay == 900:
+                context.set_custom_status({"status": "revocation_failed", "expires_at": expiry,
+                                           "cleanup_count": len(entries)})
+                raise RuntimeError("Revocation retries exhausted. Reconcile exact grants immediately.") from None
+
+
+def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: dict, *, fixed_expiry=None):
     """Own the complete entitlement lifecycle inside Durable history.
 
     The HTTP and timer triggers only start this orchestration.  Preflight, grant,
@@ -684,7 +746,7 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
     # read of the requester has to tolerate its absence.
     requested_by = input_data.get("requested_by")
 
-    expiry_time = context.current_utc_datetime + timedelta(minutes=duration)
+    expiry_time = fixed_expiry or context.current_utc_datetime + timedelta(minutes=duration)
     expiry_value = expiry_time.isoformat()
     retry_options = df.RetryOptions(5000, 5)
     instance_id = context.instance_id
@@ -803,6 +865,8 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
                 retry_options,
                 activity_payload,
             )
+            if fixed_expiry and context.current_utc_datetime >= fixed_expiry:
+                raise GrantDeadlineError("Admission expired during preflight")
             preflight_succeeded = True
             result = yield context.call_activity_with_retry(
                 grant_activity,
@@ -897,7 +961,10 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
                     raise RuntimeError(
                         "Admin ownership could not be proven during compensation; membership was not revoked"
                     ) from grant_error
-            if cleanup:
+            if cleanup and fixed_expiry:
+                yield from _revoke_with_backoff(context, cleanup, retry_options, expiry_value,
+                                               admin_owner_entity, admin_owner_payload)
+            elif cleanup:
                 cleanup_tasks = [
                     context.call_activity_with_retry(name, retry_options, payload)
                     for name, payload in cleanup
@@ -920,12 +987,13 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
                 admin_owner_claimed = False
             raise grant_error
 
-    context.set_custom_status({
-        "status": "active",
-        "expires_at": expiry_value,
-        "grants": grant_results,
-    })
-    yield context.create_timer(expiry_time)
+    if not fixed_expiry or context.current_utc_datetime < expiry_time:
+        context.set_custom_status({
+            "status": "active",
+            "expires_at": expiry_value,
+            "grants": grant_results,
+        })
+        yield context.create_timer(expiry_time)
 
     context.set_custom_status({
         "status": "revoking",
@@ -999,11 +1067,16 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
             raise RuntimeError(
                 "Admin ownership could not be proven at expiry; membership was not revoked"
             )
-    revoke_tasks = [
-        context.call_activity_with_retry(name, retry_options, payload)
-        for name, payload in reversed(owned_revocations)
-    ]
-    revoke_results = yield context.task_all(revoke_tasks)
+    if fixed_expiry:
+        revoke_results = yield from _revoke_with_backoff(
+            context, list(reversed(owned_revocations)), retry_options, expiry_value,
+            admin_owner_entity, admin_owner_payload)
+    else:
+        revoke_tasks = [
+            context.call_activity_with_retry(name, retry_options, payload)
+            for name, payload in reversed(owned_revocations)
+        ]
+        revoke_results = yield context.task_all(revoke_tasks)
     if admin_owner_claimed:
         release_result = yield context.call_entity(
             admin_owner_entity,
@@ -1347,7 +1420,6 @@ async def record_ownership_unverified_activity(activityPayload):
 
     input_data = _activity_payload(activityPayload)
     phase = str(input_data.get("phase", "unknown"))
-    verification_error = str(input_data.get("verification_error", "unavailable"))
     await log_access_event(
         event_type="AccessRevoke",
         identity_type="human",
@@ -1361,7 +1433,7 @@ async def record_ownership_unverified_activity(activityPayload):
         result="Failed",
         error_message=(
             f"ownership_unverified during {phase}: owner verification failed "
-            f"({verification_error}); the membership was intentionally not revoked "
+            "and the membership was intentionally not revoked "
             "and may still be active. Follow the manual recovery runbook in README.md."
         ),
     )

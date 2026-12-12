@@ -27,6 +27,9 @@
     Acknowledge verified fresh task hub or completed legacy drain, exact entitlement
     reconciliation, and prior Durable key rotation. This switch performs none of those steps.
 
+.PARAMETER AcceptTenantWideRoleManagement
+    Acknowledge the standing tenant-wide Graph grants to the Function managed identity.
+
 .PARAMETER SkipFunctionDeploy
     Skip deploying Function App code (useful for re-running after code changes)
 
@@ -48,15 +51,15 @@
     Existing backup service principal object ID.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement
     Deploys with default settings (zsp-lab in eastus)
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -ProjectName "my-zsp" -Location "westus2"
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" -Location "westus2"
     Deploys with custom project name and region
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -ProjectName "my-zsp" `
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" `
       -ExpectedIntuneAdminGroupId "<OBJECT_ID>" `
       -ExpectedSecurityReaderGroupId "<OBJECT_ID>" `
       -ExpectedBackupAppObjectId "<OBJECT_ID>" `
@@ -89,6 +92,9 @@ param(
     [switch]$ConfirmLifecycleMigration,
 
     [Parameter()]
+    [switch]$AcceptTenantWideRoleManagement,
+
+    [Parameter()]
     [switch]$SkipTest,
 
     [Parameter()]
@@ -111,17 +117,42 @@ param(
     [string]$ExpectedBackupSpObjectId
 )
 
-if ($BackupJobDurationMinutes -lt 1 -or $BackupJobDurationMinutes -gt $MaxAccessDurationMinutes) {
-    throw 'BackupJobDurationMinutes must be positive and fit within MaxAccessDurationMinutes.'
-}
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 # This gate precedes ALL changes, including settings that could alter old grants.
 if (-not $ConfirmLifecycleMigration) {
     throw 'Before deployment, confirm a fresh app or completed legacy lifecycle drain, exact grant reconciliation, and rotation of previously exposed Durable extension keys. Read README lifecycle migration, then pass -ConfirmLifecycleMigration. This flag performs no drain or key rotation.'
 }
+if (-not $AcceptTenantWideRoleManagement) {
+    throw 'The gateway requires standing tenant-wide Graph role-management rights. Review the Tier 0 boundary before passing -AcceptTenantWideRoleManagement.'
+}
 $PSNativeCommandUseErrorActionPreference = $false
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# Preserve recorded duration on reruns unless the operator explicitly changes it.
+if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
+    $priorManifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey('BackupJobDurationMinutes') -and
+        $priorManifest.PSObject.Properties.Name -contains 'backup_job_duration_minutes') {
+        $savedBackup = 0
+        if (-not [int]::TryParse([string]$priorManifest.backup_job_duration_minutes, [ref]$savedBackup)) {
+            throw 'Invalid recorded backup duration.'
+        }
+        $BackupJobDurationMinutes = $savedBackup
+    }
+    if (-not $PSBoundParameters.ContainsKey('MaxAccessDurationMinutes') -and
+        $priorManifest.PSObject.Properties.Name -contains 'max_access_duration_minutes') {
+        $savedDuration = 0
+        if (-not [int]::TryParse([string]$priorManifest.max_access_duration_minutes, [ref]$savedDuration) -or $savedDuration -lt 5 -or $savedDuration -gt 1440) {
+            throw 'Recorded access duration is invalid; review the manifest before rerunning.'
+        }
+        $MaxAccessDurationMinutes = $savedDuration
+    }
+}
+
+if ($BackupJobDurationMinutes -lt 1 -or $BackupJobDurationMinutes -gt $MaxAccessDurationMinutes) {
+    throw 'BackupJobDurationMinutes must be positive and fit within MaxAccessDurationMinutes.'
+}
 
 # Helper: Write JSON to temp file for cross-platform az rest compatibility
 # Avoids PS 7.0-7.2 Windows bug where double quotes are stripped from native command args
@@ -143,14 +174,14 @@ Write-Host ""
 
 # Verify prerequisites
 Write-Host "Checking prerequisites..." -ForegroundColor Yellow
-$azVersion = Invoke-ZspAz version --output json 2>$null | ConvertFrom-Json
+$azVersion = Invoke-ZspAzJson -Arguments @('version', '--output', 'json')
 if (-not $azVersion) {
     throw "Azure CLI not found. Install from https://aka.ms/installazurecli"
 }
 Write-Host "  Azure CLI: $($azVersion.'azure-cli')" -ForegroundColor Green
 
 # Check logged in
-$account = Invoke-ZspAz account show --output json 2>$null | ConvertFrom-Json
+$account = Invoke-ZspAzJson -Arguments @('account','show','--output','json')
 if (-not $account) {
     throw "Not logged in to Azure. Run 'az login' first."
 }
@@ -158,25 +189,13 @@ Write-Host "  Subscription: $($account.name)" -ForegroundColor Green
 Write-Host "  Tenant: $($account.tenantId)" -ForegroundColor Green
 
 # Get deployer principal ID
-$deployerPrincipalId = Invoke-ZspAz ad signed-in-user show --query id -o tsv 2>$null
+$deployerPrincipalId = Invoke-ZspAzText -Arguments @('ad','signed-in-user','show','--query','id','-o','tsv')
 if (-not $deployerPrincipalId) {
     throw "Could not get signed-in user. Ensure you're logged in with 'az login'."
 }
 Write-Host "  Deployer: $deployerPrincipalId" -ForegroundColor Green
 
 Write-Host ""
-
-# Preserve recorded duration on reruns unless the operator explicitly changes it.
-if ((Test-Path -LiteralPath $ManifestPath -PathType Leaf) -and -not $PSBoundParameters.ContainsKey('MaxAccessDurationMinutes')) {
-    $priorManifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
-    if ($priorManifest.PSObject.Properties.Name -contains 'max_access_duration_minutes') {
-        $savedDuration = 0
-        if (-not [int]::TryParse([string]$priorManifest.max_access_duration_minutes, [ref]$savedDuration) -or $savedDuration -lt 5 -or $savedDuration -gt 1440) {
-            throw 'Recorded access duration is invalid; review the manifest before rerunning.'
-        }
-        $MaxAccessDurationMinutes = $savedDuration
-    }
-}
 
 # Step 1: Deploy Azure Resources
 Write-Host "Step 1/7: Deploying Azure resources (Bicep)..." -ForegroundColor Cyan
@@ -329,6 +348,8 @@ $deploymentManifest = [ordered]@{
     subscription_id                = $config['SUBSCRIPTION_ID']
     resource_group_name            = $config['RESOURCE_GROUP_NAME']
     resource_group_id              = $config['RESOURCE_GROUP_ID']
+    key_vault_resource_id          = $config['KEYVAULT_ID']
+    storage_resource_id            = $config['STORAGE_ACCOUNT_ID']
     function_app_id                = $config['FUNCTION_APP_ID']
     function_app_principal_id      = $config['FUNCTION_APP_PRINCIPAL_ID']
     max_access_duration_minutes    = $MaxAccessDurationMinutes
@@ -488,6 +509,7 @@ $dcrScope = "/subscriptions/$($config['SUBSCRIPTION_ID'])/resourceGroups/$rgName
 & "$ScriptDir/Grant-Permissions.ps1" `
     -FunctionAppPrincipalId $config['FUNCTION_APP_PRINCIPAL_ID'] `
     -ResourceGroupId $config['RESOURCE_GROUP_ID'] `
+    -ManifestPath $deploymentManifestPath -AcceptTenantWideRoleManagement -Confirm:$false `
     -DcrScope $dcrScope
 
 if ($LASTEXITCODE -ne 0) {
@@ -498,6 +520,9 @@ Write-Host ""
 # Step 5: Configure Function App
 Write-Host "Step 5/7: Configuring Function App..." -ForegroundColor Cyan
 & "$ScriptDir/Configure-Function.ps1" `
+    -FunctionAppUrl $config['FUNCTION_APP_URL'] `
+    -FunctionAppResourceId $config['FUNCTION_APP_ID'] `
+    -ManifestPath $deploymentManifestPath `
     -FunctionAppName $config['FUNCTION_APP_NAME'] `
     -ResourceGroupName $config['RESOURCE_GROUP_NAME'] `
     -IntuneAdminGroupId $config['INTUNE_ADMIN_GROUP_ID'] `
@@ -672,10 +697,11 @@ Write-Host "Backup Service Principal: $($config['BACKUP_SP_OBJECT_ID'])"
 Write-Host ""
 Write-Host "Rerun command (review lifecycle migration requirements again before execution):"
 function ConvertTo-RerunLiteral { param([string]$Value) return "'" + $Value.Replace("'", "''") + "'" }
-$safeRerunCommand = './scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration' +
+$safeRerunCommand = './scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement' +
     ' -ProjectName ' + (ConvertTo-RerunLiteral $ProjectName) +
     ' -Location ' + (ConvertTo-RerunLiteral $Location) +
     ' -MaxAccessDurationMinutes ' + $MaxAccessDurationMinutes +
+    ' -BackupJobDurationMinutes ' + $BackupJobDurationMinutes +
     ' -ManifestPath ' + (ConvertTo-RerunLiteral $deploymentManifestPath) +
     ' -ExpectedIntuneAdminGroupId ' + (ConvertTo-RerunLiteral $config['INTUNE_ADMIN_GROUP_ID']) +
     ' -ExpectedSecurityReaderGroupId ' + (ConvertTo-RerunLiteral $config['SECURITY_READER_GROUP_ID']) +

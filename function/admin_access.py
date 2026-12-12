@@ -174,5 +174,5 @@ async def revoke_admin_access(
 
             # Authentication, authorization, throttling, and service failures must
             # reach Durable Functions so its retry/failure handling can act on them.
-            logging.error("Failed to remove user from group: %s", exc)
+            logging.error("Failed to remove user from group: %s", type(exc).__name__)
             raise

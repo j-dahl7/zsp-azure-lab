@@ -339,7 +339,7 @@ class GrantPermissionsStaticContractTests(unittest.TestCase):
         operations = (
             "grant GroupMember.ReadWrite.All",
             "grant RoleManagement.ReadWrite.Directory",
-            "grant User Access Administrator",
+            "grant conditional RBAC delegation",
             "grant Monitoring Metrics Publisher",
         )
 

@@ -61,6 +61,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
+    [string]$FunctionAppUrl,
+
+    [Parameter(Mandatory)]
+    [string]$FunctionAppResourceId,
+
+    [Parameter(Mandatory)]
+    [string]$ManifestPath,
+
+    [Parameter(Mandatory)]
     [string]$FunctionAppName,
 
     [Parameter(Mandatory)]
@@ -113,6 +122,18 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 $PSNativeCommandUseErrorActionPreference = $false
 . "$PSScriptRoot/Credential-Destinations.ps1"
+$receipt = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json -NoEnumerate
+if ($receipt.status -notin @('identities_configured', 'deployed_unvalidated', 'validated') -or
+    $receipt.resource_group_name -ine $ResourceGroupName -or
+    $receipt.function_app_id -ine "$($receipt.resource_group_id)/providers/Microsoft.Web/sites/$FunctionAppName" -or
+    $receipt.intune_admin_group_id -ine $IntuneAdminGroupId -or
+    $receipt.security_reader_group_id -ine $SecurityReaderGroupId -or
+    $receipt.backup_service_principal_id -ine $BackupSpObjectId -or
+    $receipt.key_vault_resource_id -ine $KeyVaultResourceId -or $receipt.storage_resource_id -ine $StorageResourceId) {
+    throw 'Configuration does not match the deployment receipt.'
+}
+$null = Get-OwnedFunctionOrigin -FunctionAppUrl $FunctionAppUrl `
+    -FunctionAppResourceId $FunctionAppResourceId -ManifestPath $ManifestPath
 $DcrEndpoint = Get-VerifiedIngestionEndpoint -Endpoint $DcrEndpoint `
     -DceResourceId $DceResourceId -ResourceGroupName $ResourceGroupName -RuleId $DcrRuleId
 
@@ -138,6 +159,7 @@ $settings = @(
 # Update Function App settings
 Write-Host "  Updating app settings..." -ForegroundColor Cyan
 Invoke-ZspAz functionapp config appsettings set `
+    --subscription $receipt.subscription_id `
     --name $FunctionAppName `
     --resource-group $ResourceGroupName `
     --settings $settings `
@@ -151,6 +173,7 @@ if ($LASTEXITCODE -ne 0) {
 # prefix. Remove only these two known legacy settings after the owned Bicep
 # deployment establishes identity endpoints and host-storage role assignments.
 Invoke-ZspAz functionapp config appsettings delete `
+    --subscription $receipt.subscription_id `
     --name $FunctionAppName `
     --resource-group $ResourceGroupName `
     --setting-names AzureWebJobsStorage DEPLOYMENT_STORAGE_CONNECTION_STRING `
