@@ -30,6 +30,12 @@
 .PARAMETER AcceptTenantWideRoleManagement
     Acknowledge the standing tenant-wide Graph grants to the Function managed identity.
 
+.PARAMETER AcceptEvidenceProtection
+    Acknowledge irreversible vault purge protection, audit charges and a workspace deletion lock.
+
+.PARAMETER AuditRetentionDays
+    Analytics retention in days. Choose 30, 90 (default), 180 or 365. Reruns cannot lower retention.
+
 .PARAMETER SkipFunctionDeploy
     Skip deploying Function App code (useful for re-running after code changes)
 
@@ -51,15 +57,15 @@
     Existing backup service principal object ID.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection
     Deploys with default settings (zsp-lab in eastus)
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" -Location "westus2"
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection -ProjectName "my-zsp" -Location "westus2"
     Deploys with custom project name and region
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" `
+    ./Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection -ProjectName "my-zsp" `
       -ExpectedIntuneAdminGroupId "<OBJECT_ID>" `
       -ExpectedSecurityReaderGroupId "<OBJECT_ID>" `
       -ExpectedBackupAppObjectId "<OBJECT_ID>" `
@@ -93,6 +99,11 @@ param(
 
     [Parameter()]
     [switch]$AcceptTenantWideRoleManagement,
+
+    [switch]$AcceptEvidenceProtection,
+
+    [ValidateSet(30,90,180,365)]
+    [int]$AuditRetentionDays = 90,
 
     [Parameter()]
     [switch]$SkipTest,
@@ -130,6 +141,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # Preserve recorded duration on reruns unless the operator explicitly changes it.
+$priorManifest = $null
 if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
     $priorManifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
     if (-not $PSBoundParameters.ContainsKey('BackupJobDurationMinutes') -and
@@ -152,6 +164,12 @@ if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
 
 if ($BackupJobDurationMinutes -lt 1 -or $BackupJobDurationMinutes -gt $MaxAccessDurationMinutes) {
     throw 'BackupJobDurationMinutes must be positive and fit within MaxAccessDurationMinutes.'
+}
+if (-not $AcceptEvidenceProtection) {
+    throw 'Review irreversible vault purge protection, audit storage charges and the workspace deletion lock before passing -AcceptEvidenceProtection.'
+}
+if (-not $PSBoundParameters.ContainsKey('AuditRetentionDays') -and $priorManifest.audit_retention_days) {
+    $AuditRetentionDays = $priorManifest.audit_retention_days
 }
 
 # Helper: Write JSON to temp file for cross-platform az rest compatibility
@@ -204,6 +222,7 @@ $deploymentOutput = & "$ScriptDir/Deploy-Azure.ps1" `
     -Location $Location `
     -MaxAccessDurationMinutes $MaxAccessDurationMinutes `
     -DeployerPrincipalId $deployerPrincipalId `
+    -AcceptEvidenceProtection -AuditRetentionDays $AuditRetentionDays `
     -ManifestPath $ManifestPath
 
 if ($LASTEXITCODE -ne 0) {
@@ -338,6 +357,10 @@ $deploymentManifest = [ordered]@{
     schema_version                  = 2
     attempt_id                      = $azureManifest.attempt_id
     backup_job_duration_minutes      = $BackupJobDurationMinutes
+    audit_retention_days            = $AuditRetentionDays
+    naming_version                  = $azureManifest.naming_version
+    host_storage_id                 = $azureManifest.host_storage_id
+    host_role_assignments           = $azureManifest.host_role_assignments
     status                          = 'identities_configured'
     project_name                   = $ProjectName
     location                       = [string]$azureManifest.location
@@ -397,6 +420,7 @@ $dceId = "/subscriptions/$($config['SUBSCRIPTION_ID'])/resourceGroups/$rgName/pr
 Write-Host "  Creating ZSPAudit_CL custom table..." -ForegroundColor Cyan
 $tableBody = @{
     properties = @{
+        retentionInDays = $AuditRetentionDays
         schema = @{
             name = "ZSPAudit_CL"
             columns = @(
@@ -433,12 +457,21 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to create ZSPAudit_CL custom table. Check deployer has Log Analytics Contributor on the workspace."
 }
 
-Write-Host "    ZSPAudit_CL table created" -ForegroundColor Green
+$verifiedTable = Invoke-ZspAzJson -Arguments @('rest','--method','GET','--url',
+    "https://management.azure.com${workspaceId}/tables/ZSPAudit_CL?api-version=2022-10-01",'--output','json')
+if ($verifiedTable.id -ine "$workspaceId/tables/ZSPAudit_CL" -or $verifiedTable.properties.retentionInDays -ne $AuditRetentionDays) {
+    throw 'ZSPAudit_CL table retention was not verified.'
+}
+Write-Host "    ZSPAudit_CL table retention verified" -ForegroundColor Green
 
 # Create Data Collection Rule
 Write-Host "  Creating Data Collection Rule..." -ForegroundColor Cyan
 $dcrBody = @{
     location = $Location
+    tags = @{
+        'nlzt-owner' = $azureManifest.azure_owner_marker
+        'nlzt-deployment' = $azureManifest.deployment_id
+    }
     properties = @{
         dataCollectionEndpointId = $dceId
         streamDeclarations = @{
@@ -702,6 +735,7 @@ $safeRerunCommand = './scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -Accept
     ' -Location ' + (ConvertTo-RerunLiteral $Location) +
     ' -MaxAccessDurationMinutes ' + $MaxAccessDurationMinutes +
     ' -BackupJobDurationMinutes ' + $BackupJobDurationMinutes +
+    ' -AcceptEvidenceProtection -AuditRetentionDays ' + $AuditRetentionDays +
     ' -ManifestPath ' + (ConvertTo-RerunLiteral $deploymentManifestPath) +
     ' -ExpectedIntuneAdminGroupId ' + (ConvertTo-RerunLiteral $config['INTUNE_ADMIN_GROUP_ID']) +
     ' -ExpectedSecurityReaderGroupId ' + (ConvertTo-RerunLiteral $config['SECURITY_READER_GROUP_ID']) +

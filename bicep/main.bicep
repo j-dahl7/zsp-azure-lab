@@ -23,7 +23,14 @@ param location string = 'eastus'
 @maxValue(1440)
 param maxAccessDurationMinutes int = 480
 
-@description('Principal ID of the deployer (for Key Vault admin access)')
+@allowed([30, 90, 180, 365])
+@description('Analytics retention in days for the workspace and custom audit table.')
+param auditRetentionDays int = 90
+
+@description('Only the wrapper may select legacy naming, for an existing deployment receipt.')
+param legacyNames bool = false
+
+@description('Legacy deployer input. The template grants no standing Key Vault Administrator access.')
 param deployerPrincipalId string
 
 @description('Additional tags for all resources')
@@ -62,6 +69,7 @@ module monitoring 'modules/monitoring.bicep' = {
   name: 'monitoring-deployment'
   scope: resourceGroup
   params: {
+    auditRetentionDays: auditRetentionDays
     projectName: projectName
     location: location
     tags: effectiveTags
@@ -73,6 +81,8 @@ module core 'modules/core.bicep' = {
   name: 'core-deployment'
   scope: resourceGroup
   params: {
+    legacyNames: legacyNames
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
     projectName: projectName
     location: location
     deployerPrincipalId: deployerPrincipalId
@@ -85,6 +95,7 @@ module function 'modules/function.bicep' = {
   name: 'function-deployment'
   scope: resourceGroup
   params: {
+    legacyNames: legacyNames
     projectName: projectName
     location: location
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
@@ -107,6 +118,8 @@ output functionAppId string = function.outputs.functionAppId
 output functionAppName string = function.outputs.functionAppName
 output functionAppUrl string = function.outputs.functionAppUrl
 output functionAppPrincipalId string = function.outputs.functionAppPrincipalId
+output hostStorageId string = function.outputs.hostStorageId
+output hostRoleAssignments array = function.outputs.hostRoleAssignments
 
 // Monitoring outputs
 output logAnalyticsWorkspaceId string = monitoring.outputs.logAnalyticsWorkspaceId

@@ -31,10 +31,18 @@ param(
     [string]$DeployerPrincipalId,
 
     [Parameter()]
-    [string]$ManifestPath = (Join-Path (Split-Path -Parent $PSScriptRoot) '.zsp-deployment.json')
+    [string]$ManifestPath = (Join-Path (Split-Path -Parent $PSScriptRoot) '.zsp-deployment.json'),
+
+    [ValidateSet(30,90,180,365)]
+    [int]$AuditRetentionDays = 90,
+
+    [switch]$AcceptEvidenceProtection
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $AcceptEvidenceProtection) {
+    throw 'Review irreversible vault purge protection, audit storage charges and the workspace deletion lock. Supply -AcceptEvidenceProtection only after review.'
+}
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 $PSNativeCommandUseErrorActionPreference = $false
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -157,6 +165,8 @@ function Write-DeploymentManifest {
         resource_group_name  = $resourceGroupName
         resource_group_id    = $expectedResourceGroupId
         max_access_duration_minutes = $MaxAccessDurationMinutes
+        audit_retention_days = $AuditRetentionDays
+        naming_version = $namingVersion
     }
 
     $entraFields = @(
@@ -165,6 +175,10 @@ function Write-DeploymentManifest {
         'backup_service_principal_app_id', 'function_app_id', 'function_app_principal_id'
     )
     if ($ExistingManifest) {
+        foreach ($field in @('host_storage_id','host_role_assignments','backup_job_duration_minutes',
+                              'key_vault_resource_id','storage_resource_id')) {
+            if ($null -ne $ExistingManifest.$field) { $manifestData[$field] = $ExistingManifest.$field }
+        }
         foreach ($field in $entraFields) {
             if ($ExistingManifest.PSObject.Properties.Name -contains $field -and
                 -not [string]::IsNullOrWhiteSpace([string]$ExistingManifest.$field)) {
@@ -255,6 +269,7 @@ $resourceGroupExists = switch (([string]$existsText).Trim().ToLowerInvariant()) 
 $attemptId = [guid]::NewGuid().ToString()
 $manifest = $null
 $deploymentId = $null
+$namingVersion = 2
 if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
     $manifest = Read-DeploymentManifest -Path $ManifestPath
     Assert-CoreManifest `
@@ -264,6 +279,22 @@ if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
         -ExpectedResourceGroupName $resourceGroupName `
         -ExpectedResourceGroupId $expectedResourceGroupId
     $deploymentId = [string]$manifest.deployment_id
+    if ($manifest.PSObject.Properties.Name -contains 'naming_version') {
+        if ($manifest.naming_version -isnot [long] -and $manifest.naming_version -isnot [int]) { throw 'Invalid naming version.' }
+        if ($manifest.naming_version -notin @(1,2)) { throw 'Unsupported naming version.' }
+        $namingVersion = $manifest.naming_version
+    }
+    elseif ($resourceGroupExists) {
+        # A previous run may already have created a short-suffix vault or host
+        # account. Changing these names would disconnect the Durable task hub.
+        $namingVersion = 1
+    }
+    if ($manifest.PSObject.Properties.Name -contains 'audit_retention_days') {
+        if (($manifest.audit_retention_days -isnot [int] -and $manifest.audit_retention_days -isnot [long]) -or
+            $manifest.audit_retention_days -notin @(30,90,180,365)) { throw 'Invalid recorded audit retention.' }
+        if (-not $PSBoundParameters.ContainsKey('AuditRetentionDays')) { $AuditRetentionDays = $manifest.audit_retention_days }
+        if ($AuditRetentionDays -lt $manifest.audit_retention_days) { throw 'Refusing to shorten recorded audit retention.' }
+    }
 }
 
 if ($resourceGroupExists) {
@@ -274,6 +305,16 @@ if ($resourceGroupExists) {
         -DeploymentId $deploymentId `
         -ExpectedResourceGroupId ([string]$manifest.resource_group_id)
     Write-Host "  Verified owned resource-group rerun: $expectedResourceGroupId" -ForegroundColor Green
+    $workspacePath = "$expectedResourceGroupId/providers/Microsoft.OperationalInsights/workspaces/$ProjectName-logs"
+    foreach ($id in @($workspacePath, "$workspacePath/tables/ZSPAudit_CL")) {
+        $old = Invoke-ZspAzJson -NotFoundIsNull -Arguments @('rest','--method','GET','--subscription',$subscriptionId,
+            '--url',"https://management.azure.com${id}?api-version=2022-10-01",'--output','json')
+        if ($null -ne $old -and ($old.id -ine $id -or
+            ($old.properties.retentionInDays -isnot [int] -and $old.properties.retentionInDays -isnot [long]) -or
+            $old.properties.retentionInDays -gt $AuditRetentionDays)) {
+            throw 'Existing audit retention is longer than requested or cannot be verified. No deployment was attempted.'
+        }
+    }
 }
 else {
     if ($manifest) {
@@ -299,6 +340,7 @@ if ($resourceGroupExists) {
 Write-Host 'Deploying Azure resources...' -ForegroundColor Yellow
 $deploymentToken = $deploymentId.Replace('-', '').Substring(0, 12)
 $deploymentName = "zsp-$ProjectName-$deploymentToken"
+$legacyNames = if ($namingVersion -eq 1) { 'true' } else { 'false' }
 $deploymentJson = Invoke-ZspAz deployment sub create `
     --name $deploymentName `
     --subscription $subscriptionId `
@@ -310,6 +352,7 @@ $deploymentJson = Invoke-ZspAz deployment sub create `
     --parameters deployerPrincipalId=$DeployerPrincipalId `
     --parameters ownerMarker=$OwnerMarker `
     --parameters deploymentId=$deploymentId `
+    --parameters auditRetentionDays=$AuditRetentionDays legacyNames=$legacyNames `
     --output json 2>$null
 $deploymentExitCode = $LASTEXITCODE
 if ($deploymentExitCode -ne 0) {
@@ -329,14 +372,14 @@ if ([string]$result.properties.provisioningState -ne 'Succeeded') {
 $outputs = $result.properties.outputs
 $requiredOutputs = @(
     'resourceGroupName', 'resourceGroupId', 'functionAppName', 'functionAppId', 'functionAppUrl',
-    'functionAppPrincipalId', 'keyVaultId', 'keyVaultName', 'storageAccountId',
+    'functionAppPrincipalId', 'hostStorageId', 'hostRoleAssignments', 'keyVaultId', 'keyVaultName', 'storageAccountId',
     'storageAccountName', 'logAnalyticsWorkspaceId',
     'logAnalyticsWorkspaceCustomerId', 'dataCollectionEndpointUrl',
     'tenantId', 'subscriptionId', 'maxAccessDurationMinutes'
 )
 foreach ($outputName in $requiredOutputs) {
     if ($outputs.PSObject.Properties.Name -notcontains $outputName -or
-        [string]::IsNullOrWhiteSpace([string]$outputs.$outputName.value)) {
+        ($outputName -ne 'hostRoleAssignments' -and [string]::IsNullOrWhiteSpace([string]$outputs.$outputName.value))) {
         throw "Azure deployment output '$outputName' is missing. The manifest was retained."
     }
 }
@@ -354,12 +397,80 @@ $null = Get-VerifiedResourceGroup `
     -DeploymentId $deploymentId `
     -ExpectedResourceGroupId $expectedResourceGroupId
 
+$workspace = [string]$outputs.logAnalyticsWorkspaceId.value
+if ($workspace -ine "$expectedResourceGroupId/providers/Microsoft.OperationalInsights/workspaces/$ProjectName-logs") {
+    throw 'Unexpected Log Analytics workspace.'
+}
+$prefix = [regex]::Escape("$expectedResourceGroupId/providers/")
+foreach ($target in @(
+    @{id=$outputs.functionAppId.value; pattern='Microsoft\.Web/sites/[a-z0-9-]+'},
+    @{id=$outputs.keyVaultId.value; pattern='Microsoft\.KeyVault/vaults/[a-z0-9-]+'},
+    @{id=$outputs.storageAccountId.value; pattern='Microsoft\.Storage/storageAccounts/[a-z0-9]+'},
+    @{id=$outputs.hostStorageId.value; pattern='Microsoft\.Storage/storageAccounts/[a-z0-9]+'}
+)) {
+    if ($target.id -isnot [string] -or $target.id -notmatch "^$prefix$($target.pattern)$") { throw 'Unexpected deployment target.' }
+}
+if ($outputs.storageAccountId.value -ieq $outputs.hostStorageId.value -or
+    $outputs.hostRoleAssignments.value -isnot [array] -or $outputs.hostRoleAssignments.value.Count -ne 3) {
+    throw 'Incomplete or conflicting Function host storage outputs.'
+}
+Assert-ZspHostAssignments $outputs.hostStorageId.value $outputs.hostRoleAssignments.value
+if ($manifest.host_role_assignments) {
+    Assert-ZspHostAssignments $manifest.host_storage_id $manifest.host_role_assignments
+    foreach ($old in $manifest.host_role_assignments) {
+        if (@($outputs.hostRoleAssignments.value | Where-Object {
+            $_.id -ieq $old.id -and $_.role -ieq $old.role
+        }).Count -ne 1) { throw 'Host assignment changed. Reconcile the retained receipt.' }
+    }
+}
+$actual = @{
+    host_storage_id = $outputs.hostStorageId.value
+    key_vault_resource_id = $outputs.keyVaultId.value
+    storage_resource_id = $outputs.storageAccountId.value
+    function_app_id = $outputs.functionAppId.value
+    function_app_principal_id = $outputs.functionAppPrincipalId.value
+}
+foreach ($field in $actual.Keys) {
+    if ($manifest.$field -and $manifest.$field -ine $actual[$field]) { throw 'Recorded resource identity changed. Reconcile the retained receipt.' }
+}
+$manifest | Add-Member NoteProperty host_storage_id $outputs.hostStorageId.value -Force
+$manifest | Add-Member -NotePropertyName host_role_assignments -NotePropertyValue $outputs.hostRoleAssignments.value -Force
+$manifest | Add-Member NoteProperty key_vault_resource_id $outputs.keyVaultId.value -Force
+$manifest | Add-Member NoteProperty storage_resource_id $outputs.storageAccountId.value -Force
 $nextManifestStatus = 'azure_deployed'
 Write-DeploymentManifest `
     -Status $nextManifestStatus `
     -DeploymentId $deploymentId `
     -ExistingManifest $manifest
 
+# A successful template operation alone does not prove the required settings.
+function Read-ProtectionSetting([string]$Id, [string]$ApiVersion) {
+    $object = Invoke-ZspAzJson -Arguments @('rest','--method','GET','--subscription',$subscriptionId,
+        '--url',"https://management.azure.com${Id}?api-version=$ApiVersion",'--output','json')
+    if ($object.id -isnot [string] -or $object.id -ine $Id) { throw 'Protection readback returned an unexpected resource.' }
+    return $object.properties
+}
+$vault = Read-ProtectionSetting $outputs.keyVaultId.value '2026-02-01'
+if ($vault.enablePurgeProtection -isnot [bool] -or -not $vault.enablePurgeProtection -or
+    $vault.softDeleteRetentionInDays -ne 7) { throw 'Vault protection was not verified.' }
+$logs = Read-ProtectionSetting $workspace '2022-10-01'
+$lock = Read-ProtectionSetting "$workspace/providers/Microsoft.Authorization/locks/zsp-protect-audit-workspace" '2020-05-01'
+if ($logs.retentionInDays -ne $AuditRetentionDays -or $lock.level -ine 'CanNotDelete') {
+    throw 'Log Analytics retention or deletion lock was not verified.'
+}
+foreach ($expected in @(
+    @{scope=$outputs.keyVaultId.value;name='zsp-vault-audit';categories=@('AuditEvent')},
+    @{scope="$($outputs.storageAccountId.value)/blobServices/default";name='zsp-blob-audit';categories=@('StorageRead','StorageWrite','StorageDelete')},
+    @{scope=$outputs.functionAppId.value;name='zsp-function-audit';categories=@('FunctionAppLogs')}
+)) {
+    $diagnostic = Read-ProtectionSetting "$($expected.scope)/providers/Microsoft.Insights/diagnosticSettings/$($expected.name)" '2021-05-01-preview'
+    if ($diagnostic.workspaceId -ine $workspace -or $diagnostic.logs -isnot [array]) { throw 'Unverified diagnostic destination.' }
+    foreach ($category in $expected.categories) {
+        if (@($diagnostic.logs | Where-Object { $_.category -ceq $category -and $_.enabled -is [bool] -and $_.enabled }).Count -ne 1) {
+            throw "Diagnostic category $category was not verified."
+        }
+    }
+}
 Write-Output "RESOURCE_GROUP_NAME=$($outputs.resourceGroupName.value)"
 Write-Output "RESOURCE_GROUP_ID=$($outputs.resourceGroupId.value)"
 Write-Output "FUNCTION_APP_NAME=$($outputs.functionAppName.value)"

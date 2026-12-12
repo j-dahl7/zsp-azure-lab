@@ -6,6 +6,37 @@ import unittest
 ROOT=Path(__file__).resolve().parents[2]
 
 class RuntimeInfrastructureContractTests(unittest.TestCase):
+    def test_audit_settings_and_lock_are_scoped_to_the_expected_resources(self):
+        core = (ROOT/'bicep/modules/core.bicep').read_text()
+        function = (ROOT/'bicep/modules/function.bicep').read_text()
+        monitoring = (ROOT/'bicep/modules/monitoring.bicep').read_text()
+        for scope, source, categories in (
+            ('keyVault', core, ['AuditEvent']),
+            ('blobService', core, ['StorageRead', 'StorageWrite', 'StorageDelete']),
+            ('functionApp', function, ['FunctionAppLogs']),
+        ):
+            block = source.split('scope: ' + scope + '\n', 1)[1].split('\n}', 1)[0]
+            self.assertIn('workspaceId: logAnalyticsWorkspaceId', block)
+            self.assertIn('enabled: true', block)
+            for category in categories:
+                self.assertIn(f"'{category}'", block)
+        self.assertIn('enablePurgeProtection: true', core)
+        self.assertIn('softDeleteRetentionInDays: 7', core)
+        self.assertIn('param auditRetentionDays int = 90', monitoring)
+        self.assertIn('retentionInDays: auditRetentionDays', monitoring)
+        self.assertIn('scope: logAnalytics', monitoring)
+        self.assertIn("level: 'CanNotDelete'", monitoring)
+
+    def test_default_names_trim_prefix_instead_of_hash(self):
+        core = (ROOT/'bicep/modules/core.bicep').read_text()
+        function = (ROOT/'bicep/modules/function.bicep').read_text()
+        self.assertIn('take(projectName, 8)', core)
+        self.assertIn("endsWith(prefix, '-') ? take(prefix, 7) : prefix", core)
+        self.assertIn(": '${vaultPrefix}-kv${uniqueSuffix}'", core)
+        for source, token in ((core, 'sa'), (function, 'fn')):
+            self.assertIn(": '${take(storagePrefix, 9)}" + token + "${uniqueSuffix}'", source)
+            self.assertIn('param legacyNames bool = false', source)
+
     def test_host_and_deployment_storage_use_identity_with_all_required_services(self):
         source=(ROOT/'bicep/modules/function.bicep').read_text()
         self.assertNotIn('listKeys()', source)
@@ -33,7 +64,8 @@ class RuntimeInfrastructureContractTests(unittest.TestCase):
         source=(ROOT/'scripts/Deploy-Lab.ps1').read_text()
         rerun=source.split('$safeRerunCommand =',1)[1].split('Write-Host $safeRerunCommand',1)[0]
         for option in ('-ConfirmLifecycleMigration','-AcceptTenantWideRoleManagement','-Location',
-                       '-MaxAccessDurationMinutes','-BackupJobDurationMinutes','-ManifestPath'):
+                       '-MaxAccessDurationMinutes','-BackupJobDurationMinutes','-ManifestPath',
+                       '-AcceptEvidenceProtection','-AuditRetentionDays'):
             self.assertIn(option,rerun)
         self.assertIn("$PSBoundParameters.ContainsKey('MaxAccessDurationMinutes')",source)
         self.assertIn('max_access_duration_minutes',source)
