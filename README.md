@@ -284,8 +284,10 @@ deployment without recording `validated` or printing a completion banner.
 
 ### Safe Reruns and Object Ownership
 
-Before its first Azure mutation, deployment writes a version-2
-`.zsp-deployment.json` at the repository root in `planned` state. The manifest
+Before creating a new group, deployment writes a version-2 manifest in
+`planned` state. Its default path is `.zsp-deployment.json` at the repository
+root. If you use `-ManifestPath`, keep that file private and use the same
+path for reruns, permission retirement and cleanup. The manifest
 binds the active tenant and subscription, project, location, exact expected
 resource-group ID, stable Azure owner marker, and a unique deployment UUID. The
 Bicep deployment writes the same owner marker and UUID to exact `nlzt-owner`
@@ -304,11 +306,14 @@ Directly invoking `bicep/main.bicep` or `main.bicepparam` is unsupported because
 an ARM resource-group upsert cannot perform the wrapper's local-manifest and
 live-tag ownership preflight.
 
-The manifest advances conservatively through `planned`, `azure_deployed`,
-`identities_configured`, and either `deployed_unvalidated` or `validated`. An
-interrupted Bicep deployment retains `planned` state and the same UUID so an
-exact retry can finish without adopting foreign infrastructure. Later failures
-do not claim a validated deployment.
+If the first Bicep deployment stops before its outputs are recorded, the
+manifest stays `planned`. On a rerun against an existing, verified group,
+the wrapper records `azure_deployed` **before** invoking Bicep to clear any
+earlier validation. Both paths keep the same deployment UUID. Check the
+actual Azure deployment and live identifiers before retrying. Neither state
+proves that the latest deployment succeeded. After Entra setup the manifest
+advances to `identities_configured`, then to `deployed_unvalidated` if the
+smoke test is skipped or `validated` after it passes.
 
 After resolving Entra objects, the manifest also records immutable group,
 application-object, service-principal, and application/client IDs plus their
@@ -388,7 +393,11 @@ FUNCTION_KEY="$(az functionapp keys list --name "$FUNCTION_APP_NAME" \
   --resource-group "$RESOURCE_GROUP_NAME" --query functionKeys.default --output tsv)"
 ```
 
-Request temporary Key Vault access for a service principal. The key reaches curl
+Request five minutes of Key Vault access, matching the printed PowerShell
+example and the lowest supported deployment maximum. Replace the two JSON
+placeholders below with the exact `backup_service_principal_id` and
+`key_vault_resource_id` from the private deployment manifest. Do not infer
+the vault name from the project prefix. The key reaches curl
 on standard input (`--header @-`), not in a `-H` argument: command-line arguments
 are visible to other local processes and to command-line logging. `printf` is a
 shell builtin, so the key never becomes a process argument:
@@ -398,10 +407,10 @@ printf 'x-functions-key: %s\n' "$FUNCTION_KEY" | curl --max-redirs 0 --header @-
   -X POST "$FUNCTION_URL/api/nhi-access" \
   -H "Content-Type: application/json" \
   -d '{
-    "sp_object_id": "BACKUP_SP_OBJECT_ID",
-    "scope": "/subscriptions/.../providers/Microsoft.KeyVault/vaults/zsp-lab-kv-XXXXXX",
+    "sp_object_id": "<backup_service_principal_id>",
+    "scope": "<key_vault_resource_id>",
     "role": "Key Vault Secrets User",
-    "duration_minutes": 10,
+    "duration_minutes": 5,
     "workflow_id": "manual-test"
   }'
 ```
@@ -418,7 +427,8 @@ restricted lifecycle polling response. Admission does not prove access already e
 ```
 
 Validate that `statusQueryGetUri` is exactly the same verified Function origin
-and `/api/access-status/{id}` path, with no query or fragment. Send the ordinary
+and `/api/access-status/{id}` path, with no query or fragment. Set
+`STATUS_QUERY_GET_URI` to that verified URL. Send the ordinary
 Function key in `X-Functions-Key` for every poll, and do not follow redirects:
 
 ```bash
@@ -483,24 +493,30 @@ instance cannot bypass the gate after an app-setting change.
 zsp-azure-lab/
 ├── README.md
 ├── bicep/
-│   ├── main.bicep            # Main orchestrator
+│   ├── main.bicep            # Resource group and module orchestration
 │   ├── main.bicepparam       # Parameter template
 │   └── modules/
-│       ├── core.bicep        # RG, Key Vault, Storage
+│       ├── core.bicep        # Key Vault, target storage and diagnostics
 │       ├── function.bicep    # Function App, Plan, Insights
-│       └── monitoring.bicep  # Log Analytics, DCE
+│       └── monitoring.bicep  # Log Analytics, workspace lock and DCE
 ├── scripts/
 │   ├── Deploy-Lab.ps1        # Main deployment script
 │   ├── Deploy-Azure.ps1      # Bicep deployment
+│   ├── Azure-Cli.ps1         # Checked CLI calls and conditional delegation
+│   ├── Credential-Destinations.ps1 # Function endpoint checks
 │   ├── Retire-GatewayPermissions.ps1 # Preview and retire reviewed direct assignments
+│   ├── Remove-LegacyGraphGrants.ps1 # Reviewed legacy app-role migration
 │   ├── Setup-EntraID.ps1     # Entra ID objects
-│   ├── Grant-Permissions.ps1 # Graph API permissions
-│   ├── Configure-Function.ps1# Function settings
+│   ├── Grant-Permissions.ps1 # Graph app roles and scoped Azure RBAC
+│   ├── Configure-Function.ps1 # Function settings
 │   ├── Test-Lab.ps1          # Smoke tests
 │   └── Cleanup-Lab.ps1       # Exact-ID, provenance-checked cleanup
 ├── function/
 │   ├── .funcignore           # Excludes local secrets and development files
 │   ├── function_app.py       # Main function handlers
+│   ├── access_safety.py      # Grant validation and entitlement identity
+│   ├── client_lifecycle.py   # SDK client lifetime
+│   ├── security_boundaries.py # Verified service destinations
 │   ├── nhi_access.py         # NHI ZSP logic
 │   ├── admin_access.py       # Human ZSP logic
 │   ├── audit.py              # Logging utilities
