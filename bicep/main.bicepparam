@@ -15,6 +15,8 @@ param location = 'eastus'
 
 // Maximum access duration in minutes (5-1440)
 param maxAccessDurationMinutes = 480
+param auditRetentionDays = 90
+param legacyNames = false
 
 // Required ownership inputs. Use scripts/Deploy-Azure.ps1 so these values are
 // generated, persisted, and verified before a deployment mutates Azure.

@@ -145,3 +145,42 @@ function Read-ZspGraphCollection {
     } while ($true)
     return [pscustomobject]@{ value=$items.ToArray() }
 }
+
+# Each target is limited to the backup identity and its own supported roles.
+# Write conditions inspect the request. Delete conditions inspect the assignment.
+function Get-GrantCondition([string]$roles, [string]$backup) {
+    $checks = foreach ($action in @('write','delete')) {
+        $source = if ($action -eq 'write') { '@Request' } else { '@Resource' }
+        $field = "$source[Microsoft.Authorization/roleAssignments"
+        "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/$action'})) OR (" +
+            "$($field):RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$roles} AND " +
+            "$($field):PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'} AND " +
+            "$($field):PrincipalId] ForAnyOfAnyValues:GuidEquals {$backup}))"
+    }
+    return $checks -join ' AND '
+}
+function Get-ZspDelegations($receipt) {
+    $backup = $receipt.backup_service_principal_id
+    $reader = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+    return @(
+        @{scope=$receipt.key_vault_resource_id;condition=Get-GrantCondition "4633458b-17de-408a-b874-0445c86b69e6, 21090545-7ca7-4776-b22c-e363652d74d2, $reader" $backup},
+        @{scope=$receipt.storage_resource_id;condition=Get-GrantCondition "ba92f5b4-2d11-453d-a403-e96b0029c9fe, 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1, $reader" $backup}
+    )
+}
+
+function Assert-ZspHostAssignments([string]$Storage, $Assignments) {
+    $hostRoles = @('b7e6dc6d-f1e8-4753-8033-0f276bb0955b','974c5e8b-45b9-4653-ba55-5f855dd0fb88','0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3')
+    $uuid = '[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+    if ($Assignments -isnot [array] -or $Assignments.Count -ne $hostRoles.Count) {
+        throw 'Incomplete host storage assignments.'
+    }
+    $seen = @{}
+    foreach ($entry in $Assignments) {
+        if ($entry.role -isnot [string] -or $entry.role -notin $hostRoles -or $entry.id -isnot [string] -or
+            $entry.id -notmatch "^$([regex]::Escape($Storage))/providers/Microsoft\.Authorization/roleAssignments/$uuid\z" -or
+            $seen.ContainsKey($entry.role) -or $seen.ContainsKey($entry.id)) {
+            throw 'Invalid or duplicate recorded host assignment.'
+        }
+        $seen[$entry.role] = $seen[$entry.id] = $true
+    }
+}
