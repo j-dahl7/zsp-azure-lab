@@ -175,6 +175,7 @@ class AuditWriteTests(unittest.IsolatedAsyncioTestCase):
 
         query = audit.build_kql_query_unrevoked_expired_grants()
         self.assertIn("let grace = 15m;", query)
+        self.assertEqual(query.count("TimeGenerated > ago(30d)"), 3)
         self.assertIn('EventType == "AccessGrant"', query)
         self.assertIn('EventType == "AccessRevoke"', query)
         self.assertIn(

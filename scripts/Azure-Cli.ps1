@@ -135,8 +135,13 @@ function Read-ZspGraphCollection {
             $items.Add($row)
         }
         if ($page.PSObject.Properties.Name -notcontains '@odata.nextLink') { break }
-        $Url = $page.'@odata.nextLink'
-        if ([string]::IsNullOrWhiteSpace($Url)) { throw 'Missing Graph continuation link.' }
+        $next = $page.'@odata.nextLink'
+        if ($next -isnot [string] -or [string]::IsNullOrWhiteSpace($next) -or
+            $next.Length -gt 8192 -or $next -match '[\s#\\]' -or
+            -not $next.StartsWith("https://graph.microsoft.com$($first.AbsolutePath)?", [StringComparison]::Ordinal)) {
+            throw 'Invalid Graph continuation link.'
+        }
+        $Url = $next
     } while ($true)
     return [pscustomobject]@{ value=$items.ToArray() }
 }

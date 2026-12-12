@@ -7,7 +7,7 @@ import os
 import sys
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -278,6 +278,8 @@ class EndpointSafetyTests(unittest.IsolatedAsyncioTestCase):
         name, payload = client.calls[0]
         self.assertEqual(name, function_app.LIFECYCLE_ORCHESTRATOR)
         self.assertEqual(payload["access_type"], "nhi_bundle")
+        self.assertEqual(datetime.fromisoformat(payload['expires_at']) - datetime.fromisoformat(payload['admitted_at']),
+                         timedelta(minutes=35))
         self.assertEqual(len(payload["grants"]), 2)
         grant.assert_not_awaited()
 
@@ -837,7 +839,7 @@ class ActivityFailureAuditTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(audit_fields["principal_id"], principal_id)
                 self.assertEqual(audit_fields["target"], target)
                 self.assertEqual(audit_fields["result"], "Failed")
-                self.assertEqual(audit_fields["error_message"], str(operation_error))
+                self.assertEqual(audit_fields["error_message"], type(operation_error).__name__)
                 self.assertEqual(
                     audit_fields["lifecycle_id"], payload["lifecycle_id"]
                 )
@@ -886,6 +888,7 @@ class ActivityFailureAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["lifecycle_id"], "admin-lifecycle")
         self.assertEqual(fields["entitlement_id"], "admin-membership")
         self.assertIn("ownership_unverified during expiry", fields["error_message"])
+        self.assertNotIn("entity storage unavailable", fields["error_message"])
 
     async def test_ownership_lost_activity_records_exact_ids(self):
         audit = AsyncMock()
@@ -1228,6 +1231,82 @@ class PrivateLifecycleSecurityTests(unittest.IsolatedAsyncioTestCase):
         return {"api_version": 2, "access_type": "nhi", "sp_object_id": SP_ID,
                 "scope": SCOPE, "role": "Key Vault Secrets User", "duration_minutes": 2,
                 "workflow_id": "manual-test", **changes}
+
+    async def test_admission_overwrites_caller_times_and_counts_queue_delay(self):
+        client = FakeDurableClient()
+        response = await function_app._start_access_lifecycle(
+            FakeRequest({}), client, self.nhi_input(admitted_at="invalid", expires_at="2099-01-01"))
+        self.assertEqual(response.status_code, 202)
+        name, data = client.calls[0]
+        self.assertEqual(name, 'access_lifecycle_orchestrator_v3')
+        start = datetime.fromisoformat(data['admitted_at'])
+        end = datetime.fromisoformat(data['expires_at'])
+        self.assertEqual(end - start, timedelta(minutes=2))
+        context = FakeOrchestrationContext(data)
+        context.current_utc_datetime = start + timedelta(seconds=80)
+        run = function_app.access_lifecycle_orchestrator_v3(context)
+        authorization = next(run)
+        policy = await function_app.authorize_access_lifecycle_activity(authorization[2])
+        self.assertEqual(run.send(policy)[1], 'check_nhi_entitlement_activity')
+        grant = run.send({'status': 'absent'})
+        self.assertEqual(grant[2]['expires_at'], end.isoformat())
+        context.current_utc_datetime = end + timedelta(seconds=1)
+        self.assertEqual(run.send({'status': 'granted'})[0], "all")
+        self.assertNotIn("active", [status['status'] for status in context.custom_statuses])
+
+    async def test_v3_rejects_expired_or_inconsistent_windows_before_grant(self):
+        data = function_app._stamp_admission(self.nhi_input())
+        start = datetime.fromisoformat(data['admitted_at'])
+        for change, delay in [({}, 120), ({'expires_at': 'invalid'}, 1),
+                              ({'expires_at': (start + timedelta(hours=3)).isoformat()}, 1),
+                              ({'admitted_at': None}, 1), ({}, -1)]:
+            context = FakeOrchestrationContext({**data, **change})
+            context.current_utc_datetime = start + timedelta(seconds=delay)
+            run = function_app.access_lifecycle_orchestrator_v3(context)
+            policy = await function_app.authorize_access_lifecycle_activity(next(run)[2])
+            with self.assertRaises(function_app.GrantDeadlineError):
+                run.send(policy)
+            self.assertEqual(len(context.activity_calls), 1)
+
+    async def test_v3_expiry_during_preflight_does_not_compensate_an_unattempted_grant(self):
+        data = function_app._stamp_admission(self.nhi_input())
+        context = FakeOrchestrationContext(data)
+        context.current_utc_datetime = datetime.fromisoformat(data['admitted_at'])
+        run = function_app.access_lifecycle_orchestrator_v3(context)
+        policy = await function_app.authorize_access_lifecycle_activity(next(run)[2])
+        self.assertEqual(run.send(policy)[1], 'check_nhi_entitlement_activity')
+        context.current_utc_datetime = datetime.fromisoformat(data['expires_at'])
+        with self.assertRaises(function_app.GrantDeadlineError):
+            run.send({'status': 'absent'})
+        self.assertEqual(context.task_all_calls, [])
+        self.assertEqual(len(context.activity_calls), 2)
+
+    def test_v3_revocation_retries_are_bounded_and_keep_the_same_entitlement(self):
+        context = FakeOrchestrationContext({})
+        payload = {"assignment_id": "exact"}
+        run = function_app._revoke_with_backoff(context, [('revoke_role_assignment_activity', payload)],
+                                                None, 'expiry', None, None)
+        first = next(run)
+        for delay in (60, 300, 900):
+            timer = run.throw(RuntimeError('temporary'))
+            self.assertEqual(timer, ('timer', context.current_utc_datetime + timedelta(seconds=delay)))
+            context.current_utc_datetime = timer[1]
+            self.assertEqual(run.send(None), first)
+        with self.assertRaisesRegex(RuntimeError, 'retries exhausted'):
+            run.throw(RuntimeError('private error'))
+        self.assertEqual(context.custom_statuses[-1]['status'], 'revocation_failed')
+
+    def test_v3_delayed_retry_stops_on_owner_loss(self):
+        context = FakeOrchestrationContext({})
+        run = function_app._revoke_with_backoff(context, [('revoke_group_membership_activity', {})],
+                                                None, 'expiry', 'entity', {})
+        next(run)
+        self.assertEqual(run.throw(RuntimeError('temporary'))[0], 'timer')
+        self.assertEqual(run.send(None)[1], 'verify')
+        with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+            run.send({'owned': True, 'owner': 'other'})
+        self.assertEqual(len(context.task_all_calls), 1)
+        self.assertEqual(context.custom_statuses[-1]['status'], 'ownership_lost')
 
     async def test_response_contains_no_reusable_durable_management_capabilities(self):
         client = FakeDurableClient()

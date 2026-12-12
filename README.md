@@ -29,9 +29,10 @@ Verify storage RBAC propagation, host startup, deployment-package access, audit
 ingestion, and exact revocation before reopening admission. Offline checks do
 not prove those tenant-specific outcomes.
 
-This release retires the registered `access_lifecycle_orchestrator` and
-`revocation_orchestrator` handlers and starts only
-`access_lifecycle_orchestrator_v2`. **In-flight legacy histories and timers
+New HTTP and scheduled requests start `access_lifecycle_orchestrator_v3`.
+The v2 orchestrator stays registered to preserve existing histories and
+revocation timers. Older, unversioned `access_lifecycle_orchestrator` and
+`revocation_orchestrator` handlers remain retired. **In-flight legacy histories and timers
 cannot replay their retired handlers after the new code is deployed.** Do not
 publish this code over a running legacy task hub and assume cleanup will run.
 
@@ -67,6 +68,16 @@ operator work, **not evidence or an automatic check that it happened**. The
 script refuses all changes until it is supplied, including settings changes
 when `-SkipFunctionDeploy` is used. Direct Core Tools/zip publishing bypasses
 this script guard and still requires the same migration process.
+
+The HTTP and timer triggers record a trusted UTC admission time and expiry.
+Queue delay, authorization retries and the grant itself consume that window.
+The v3 workflow rejects expired preflight work and begins revocation immediately
+if a grant returns late. A failed revoke or compensation gets additional Durable
+retries after 1, 5 and 15 minutes, each with its own bounded activity retries.
+A delayed admin retry requires a fresh ownership check. Monitor
+`revocation_failed`, `ownership_unverified` and `ownership_lost` and reconcile
+the exact entitlement immediately. There is no independent expiry service.
+If a host or task hub fails, access can remain active.
 
 The new orchestration records policy admission in Durable history before any
 privilege operation. Preflight and grant activities also recheck current
@@ -159,6 +170,8 @@ learning how it works, start there.
 
 ## Prerequisites
 
+- Python 3.12 and `jq` for the Bash examples. Azure Functions Core Tools is recommended. The deployer can also build an explicit ZIP package.
+
 - Azure subscription with Owner access
 - Azure CLI configured (`az login`)
 - PowerShell 7.6 or later (`pwsh`); every script declares `#Requires -Version 7.6`
@@ -190,14 +203,20 @@ cd zsp-azure-lab
 
 ### 2. Deploy
 
+Review the tenant-wide Graph grant and the migration checklist before using
+either example. `-AcceptTenantWideRoleManagement` is a separate acknowledgement
+of the Function identity's standing rights. Without it the deployment stops
+before any provider calls. Plan manual Azure cleanup and assign a cost owner
+before provisioning. The cleanup helper cannot delete the resource group.
+
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -ProjectName "zsp-lab" -Location "eastus" -MaxAccessDurationMinutes 480
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "zsp-lab" -Location "eastus" -MaxAccessDurationMinutes 480
 ```
 
 Or with custom settings:
 
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -ProjectName "my-zsp" -Location "westus2"
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" -Location "westus2"
 ```
 
 The script:
@@ -216,7 +235,9 @@ Microsoft Graph, Entra directory-role, RBAC, Function deployment, and test
 operations. Inspect the active subscription/tenant and every parameter before
 execution.
 
-Current deployment parameters are `-ProjectName`, `-Location`,
+Current deployment parameters include `-ProjectName`, `-Location`,
+`-ConfirmLifecycleMigration`, `-AcceptTenantWideRoleManagement`,
+`-BackupJobDurationMinutes` (1 through the effective maximum, default 35),
 `-MaxAccessDurationMinutes` (5–1440; default 480),
 `-SkipFunctionDeploy`, `-SkipTest`, `-ManifestPath`, and the four optional
 explicit identity assertions:
@@ -271,7 +292,7 @@ deployment that reuses already-owned, provenance-marked Entra objects, supply
 all four IDs:
 
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -ProjectName "zsp-lab" `
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "zsp-lab" `
   -ExpectedIntuneAdminGroupId "<group-object-id>" `
   -ExpectedSecurityReaderGroupId "<group-object-id>" `
   -ExpectedBackupAppObjectId "<application-object-id-not-client-id>" `
@@ -551,28 +572,34 @@ project name; cleanup never purges a vault automatically. Project names must
 start with a lowercase letter and cannot contain adjacent or trailing hyphens.
 
 The manifest records the access-duration policy and exact Function identity.
-Reruns preserve the recorded maximum duration unless explicitly changed and
+Reruns preserve the recorded maximum and backup durations unless explicitly changed and
 print a command with the location, manifest path, duration and required migration
-acknowledgement. The default backup schedule is **01:55 UTC**, not local time.
+acknowledgement. The default backup schedule is **01:55 UTC**.
 
 PowerShell entry points require 7.6. The CLI adapter separates stdout JSON from
 diagnostics and preserves native arguments on Windows. Failure warnings include
 bounded provider codes without echoing bodies or credentials; permission retry
-loops retry only recognized transient failures. Default cleanup explicitly warns
-that the live Function identity and its Tier 0 grants remain unless full owned
-Azure-resource cleanup is requested.
+loops retry only recognized transient failures. Entra-only cleanup leaves Azure
+resources in place. Review all grants and charges independently.
 
-The remaining group-scoped User Access Administrator delegation and legacy
-directory-role API are deliberate compatibility boundaries, not newly claimed
-least-privilege production architecture. For production, design resource-scoped
-conditional delegation and unified role assignments together with exact-grant
-migration. Do not replace them piecemeal or assume that narrowing Azure RBAC
-removes the gateway's separate tenant-wide Graph privilege.
+New deployments use [conditional delegation](https://learn.microsoft.com/en-us/azure/role-based-access-control/delegate-role-assignments-examples)
+with Role Based Access Control Administrator on the exact lab vault and backup
+storage account. Both assignment creation and deletion are limited to the
+recorded backup service principal. The vault allows Key Vault Secrets User,
+Key Vault Reader and Reader. Storage allows Storage Blob Data Contributor,
+Storage Blob Data Reader and Reader. Other principals require separate review.
+Readback must match the expected condition. A legacy group-wide User Access
+Administrator grant stops configuration. Keep existing revocation workers
+operational until active entitlements drain, then have the subscription owner
+review and reconcile the exact legacy assignment. Never remove required access
+mid-revocation. The Azure restrictions do not narrow the separate tenant-wide
+Graph permissions. Function-key admission still identifies a route, not an
+individual caller. Production requires caller-bound authorization and approval.
 
 A Durable Entity serializes ownership of each user/group membership. Only the
 lifecycle that claimed that entity may revoke the membership it created.
 
-If the entity confirms a different owner, the orchestrator sets
+At the initial ownership check, if the entity confirms a different owner, the orchestrator sets
 `customStatus.status` to `ownership_lost`. If the ownership lookup itself throws,
 it sets `customStatus.status` to `ownership_unverified`. Both paths attempt a
 correlated `Result == "Failed"` `AccessRevoke` row in `ZSPAudit_CL`, retain the
@@ -601,12 +628,16 @@ hunt for the failure this design can produce: a grant that is past its expiry
 with no successful `AccessRevoke` for that exact `LifecycleId` and
 `EntitlementId`. It never guesses using principal and target, because repeated
 admin lifecycles and multiple NHI roles on one scope make that heuristic both
-false-positive and false-negative prone.
+false-positive and false-negative prone. The example scans 30 days to match
+the configured retention window. Reconcile older unresolved grants separately.
+A grace period can overlap revocation retries. Check the current status before
+intervening. This hunt is a recommendation and is not automatically deployed.
 
 ```kusto
 let grace = 15m;
 let exact_grants =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessGrant" and Result == "Success"
     | where isnotempty(ExpiresAt)
     | extend Expiry = todatetime(ExpiresAt)
@@ -622,6 +653,7 @@ let exact_grants =
       by LifecycleId, EntitlementId;
 let exact_revokes =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessRevoke" and Result == "Success"
     | where isnotempty(LifecycleId) and isnotempty(EntitlementId)
     | summarize RevokeTime = max(TimeGenerated) by LifecycleId, EntitlementId;
@@ -634,6 +666,7 @@ let exact_findings =
         Finding = "Expired lifecycle entitlement with no successful revoke";
 let legacy_findings =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessGrant" and Result == "Success"
     | where isnotempty(ExpiresAt)
     | extend LastExpiry = todatetime(ExpiresAt)
@@ -687,31 +720,27 @@ Remove the manifest-recorded Entra groups, application, and service principal:
 ./scripts/Cleanup-Lab.ps1 -ConfirmProject "zsp-lab"
 ```
 
-For full lab cleanup, also request deletion of the exact manifest-recorded
-Azure resource group. Preview it first:
+To inspect the recorded Azure group alongside the Entra inventory, use the
+read-only preview.
 
 ```powershell
 ./scripts/Cleanup-Lab.ps1 -ConfirmProject "zsp-lab" -DestroyAzureResources -WhatIf
 ```
 
-After reviewing the preview, run the full cleanup:
+`-DestroyAzureResources` requires explicit `-WhatIf`. A live request stops
+before any provider calls or manifest changes, even if the group is already
+absent. Group tags cannot establish ownership of every child. This script
+never deletes the Azure resource group.
 
-```powershell
-./scripts/Cleanup-Lab.ps1 -ConfirmProject "zsp-lab" -DestroyAzureResources
-```
+Keep the manifest private. The separate Entra cleanup above leaves Azure
+resources in place. Have the owners independently review every resource,
+dependency, outstanding revocation, managed identity, tenant-wide Graph grant,
+Azure RBAC assignment and ongoing charge. Preserve the Function until all
+access revocations are verified. Stop if any ownership or dependency is unclear.
 
-`-DestroyAzureResources` is optional; without it, the exact owner-tagged Azure
-resource group, Function managed identity, its Graph permissions, Azure RBAC
-assignments, and manifest remain. With it, cleanup first verifies and deletes
-only present exact-ID Entra objects, confirms those exact IDs are absent, and
-then requests asynchronous deletion of the exact owner-tagged resource group.
-Azure or Graph failures are not suppressed.
-
-The manifest is never removed in the same run that starts asynchronous
-resource-group deletion. Rerun cleanup after Azure reports the resource group
-absent; already-absent exact Entra IDs are handled safely. Only when every
-recorded object and the resource group are confirmed absent does cleanup remove
-the manifest. This also makes a partial cleanup failure safely retryable.
+After the owners confirm independent Azure cleanup, the Entra-only path
+can remove the receipt when the recorded group and all recorded Entra IDs
+are absent. The preview always retains the receipt.
 
 Cleanup parameters are mandatory `-ConfirmProject`, optional `-ManifestPath`,
 `-DestroyAzureResources`, and PowerShell's common `-WhatIf`. Never replace this

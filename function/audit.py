@@ -145,7 +145,7 @@ def log_access_event(
         # transport failure has to reach the caller. Completing an access grant
         # with nothing in ZSPAudit_CL is the failure this lab exists to prevent;
         # the activity wrappers decide whether to retry or compensate.
-        logging.error(f"Failed to send audit log: {e}")
+        logging.error("Failed to send audit log: %s", type(e).__name__)
         raise AuditWriteError(f"Failed to send audit log: {e}") from e
 
 
@@ -212,6 +212,7 @@ def build_kql_query_unrevoked_expired_grants(grace_minutes: int = 15) -> str:
 let grace = {grace_minutes}m;
 let exact_grants =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessGrant" and Result == "Success"
     | where isnotempty(ExpiresAt)
     | extend Expiry = todatetime(ExpiresAt)
@@ -227,6 +228,7 @@ let exact_grants =
       by LifecycleId, EntitlementId;
 let exact_revokes =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessRevoke" and Result == "Success"
     | where isnotempty(LifecycleId) and isnotempty(EntitlementId)
     | summarize RevokeTime = max(TimeGenerated) by LifecycleId, EntitlementId;
@@ -239,6 +241,7 @@ let exact_findings =
         Finding = "Expired lifecycle entitlement with no successful revoke";
 let legacy_findings =
     ZSPAudit_CL
+    | where TimeGenerated > ago(30d)
     | where EventType == "AccessGrant" and Result == "Success"
     | where isnotempty(ExpiresAt)
     | extend LastExpiry = todatetime(ExpiresAt)

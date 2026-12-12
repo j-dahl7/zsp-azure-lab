@@ -189,12 +189,12 @@ class ReadmeCommandBlockTests(unittest.TestCase):
         self.assertGreaterEqual(len(previews), 3, previews)
         self.assertGreaterEqual(sum(invoked(command) == "cleanup-lab.ps1" for command in previews), 2, previews)
 
-    def test_full_cleanup_is_previewed_in_its_own_block_before_it_runs(self) -> None:
+    def test_whole_group_cleanup_is_shown_only_as_an_explicit_preview(self) -> None:
         previews = [line for line, commands in self.blocks if commands == [DESTROY_PREVIEW]]
-        runs = [line for line, commands in self.blocks if commands == [DESTROY_RUN]]
+        requests = [command for _, commands in self.blocks for command in commands
+                    if "-destroyazureresources" in command.lower()]
         self.assertEqual(len(previews), 1, f"expected one block holding only `{DESTROY_PREVIEW}`")
-        self.assertEqual(len(runs), 1, f"expected one block holding only `{DESTROY_RUN}`")
-        self.assertLess(previews[0], runs[0], "the full-cleanup preview must come before the full cleanup")
+        self.assertEqual(requests, [DESTROY_PREVIEW])
 
 
 if __name__ == "__main__":
