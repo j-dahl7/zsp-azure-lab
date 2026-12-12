@@ -146,6 +146,7 @@ function Write-DeploymentManifest {
     $manifestData = [ordered]@{
         schema_version       = 2
         status               = $Status
+        attempt_id           = $attemptId
         project_name         = $ProjectName
         location             = $Location
         provenance_marker    = "nine-lives-zsp:v1;tenant=$tenantId;project=$ProjectName"
@@ -251,6 +252,7 @@ $resourceGroupExists = switch (([string]$existsText).Trim().ToLowerInvariant()) 
     default { throw "Azure returned an invalid existence result for resource group '$resourceGroupName'." }
 }
 
+$attemptId = [guid]::NewGuid().ToString()
 $manifest = $null
 $deploymentId = $null
 if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
@@ -288,6 +290,12 @@ else {
     }
 }
 
+if ($manifest.entra_pending -or $manifest.entra_partial) {
+    throw 'Unfinished Entra setup. Reconcile the journal and clean up exact objects before retry.'
+}
+if ($resourceGroupExists) {
+    Write-DeploymentManifest -Status 'azure_deployed' -DeploymentId $deploymentId -ExistingManifest $manifest
+}
 Write-Host 'Deploying Azure resources...' -ForegroundColor Yellow
 $deploymentToken = $deploymentId.Replace('-', '').Substring(0, 12)
 $deploymentName = "zsp-$ProjectName-$deploymentToken"
@@ -346,12 +354,7 @@ $null = Get-VerifiedResourceGroup `
     -DeploymentId $deploymentId `
     -ExpectedResourceGroupId $expectedResourceGroupId
 
-$nextManifestStatus = if ($manifest -and [string]$manifest.status -notin @('planned', 'azure_deployed')) {
-    [string]$manifest.status
-}
-else {
-    'azure_deployed'
-}
+$nextManifestStatus = 'azure_deployed'
 Write-DeploymentManifest `
     -Status $nextManifestStatus `
     -DeploymentId $deploymentId `

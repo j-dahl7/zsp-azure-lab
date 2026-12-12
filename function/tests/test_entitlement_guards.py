@@ -250,6 +250,31 @@ class AdminEntitlementTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(graph.post_calls, 0)
 
+    async def test_expired_or_invalid_deadline_never_creates_access(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from access_safety import GrantDeadlineError
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 7, 10, 19, 0, tzinfo=timezone.utc)
+
+        with patch("access_safety.datetime", Clock):
+            for deadline in (None, "bad", "2026-07-10T19:01:00", "2026-07-10T19:00:00Z", "2026-07-10T18:59:59Z"):
+                for members in ([], [USER_ID]):
+                    graph = FakeGraphClient(member_pages=[members])
+                    with self.assertRaises(GrantDeadlineError):
+                        await grant_admin_access(USER_ID, GROUP_ID, 60, "incident", graph_client=graph,
+                                                 expires_at=deadline, preflight_recorded=True)
+                    self.assertEqual(graph.post_calls, 0)
+                assignments = FakeRoleAssignments(existing=[])
+                with self.assertRaises(GrantDeadlineError):
+                    await grant_nhi_access(SP_ID, SCOPE, "Reader", 30, "manual-test",
+                                           auth_client=FakeAuthorizationClient(assignments),
+                                           expires_at=deadline, preflight_recorded=True)
+                self.assertEqual(assignments.create_calls, 0)
+
     async def test_absent_user_allows_new_membership(self):
         graph = FakeGraphClient(member_pages=[[]])
 
@@ -258,7 +283,7 @@ class AdminEntitlementTests(unittest.IsolatedAsyncioTestCase):
             GROUP_ID,
             60,
             "Incident response investigation",
-            graph_client=graph,
+            graph_client=graph, expires_at="2096-07-10T19:00:00+00:00",
         )
 
         self.assertEqual(result["status"], "granted")
@@ -274,12 +299,12 @@ class AdminEntitlementTests(unittest.IsolatedAsyncioTestCase):
             "Incident response investigation",
             graph_client=graph,
             preflight_recorded=True,
-            expires_at="2026-07-10T19:00:00+00:00",
+            expires_at="2096-07-10T19:00:00+00:00",
         )
 
         self.assertEqual(result["status"], "granted")
         self.assertFalse(result["created"])
-        self.assertEqual(result["expires_at"], "2026-07-10T19:00:00+00:00")
+        self.assertEqual(result["expires_at"], "2096-07-10T19:00:00+00:00")
         self.assertEqual(graph.post_calls, 0)
 
     async def test_admin_absence_preflight_has_no_side_effect(self):
@@ -379,7 +404,7 @@ class NhiEntitlementTests(unittest.IsolatedAsyncioTestCase):
 
         assignments = WrongScopeAssignments()
         with self.assertRaisesRegex(PermissionError, 'admitted scope'):
-            await grant_nhi_access(SP_ID, SCOPE, 'Reader', 30, 'manual-test', auth_client=FakeAuthorizationClient(assignments))
+            await grant_nhi_access(SP_ID, SCOPE, 'Reader', 30, 'manual-test', auth_client=FakeAuthorizationClient(assignments), expires_at='2096-07-10T19:00:00Z')
         self.assertEqual(assignments.create_calls, 1)
         self.assertEqual(assignments.delete_calls, 0)
 
@@ -391,7 +416,7 @@ class NhiEntitlementTests(unittest.IsolatedAsyncioTestCase):
                 return result
         assignments = MissingScopeAssignments()
         with self.assertRaisesRegex(PermissionError, 'admitted scope'):
-            await grant_nhi_access(SP_ID, SCOPE, 'Reader', 30, 'manual-test', auth_client=FakeAuthorizationClient(assignments))
+            await grant_nhi_access(SP_ID, SCOPE, 'Reader', 30, 'manual-test', auth_client=FakeAuthorizationClient(assignments), expires_at='2096-07-10T19:00:00Z')
         self.assertEqual(assignments.delete_calls, 0)
 
     async def test_preexisting_matching_role_assignment_is_rejected(self):
@@ -450,7 +475,7 @@ class NhiEntitlementTests(unittest.IsolatedAsyncioTestCase):
             auth_client=FakeAuthorizationClient(assignments),
             assignment_name=assignment_name,
             preflight_recorded=True,
-            expires_at="2026-07-10T18:30:00+00:00",
+            expires_at="2096-07-10T18:30:00+00:00",
         )
 
         self.assertFalse(result["created"])
@@ -479,7 +504,7 @@ class NhiEntitlementTests(unittest.IsolatedAsyncioTestCase):
                 "Reader",
                 30,
                 "manual-test",
-                auth_client=FakeAuthorizationClient(assignments),
+                auth_client=FakeAuthorizationClient(assignments), expires_at="2096-07-10T19:00:00+00:00",
             )
 
         self.assertEqual(assignments.create_calls, 1)

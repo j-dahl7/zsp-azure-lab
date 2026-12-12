@@ -82,13 +82,13 @@ class SetupEntraIdStaticContractTests(unittest.TestCase):
     def test_role_member_lookups_and_writes_check_native_exit_codes(self) -> None:
         operations = (
             (
-                "$existingIntuneMember = Invoke-ZspAz rest --method GET",
+                "$existingIntuneMember = Read-ZspGraphCollection",
                 "$intuneMemberLookupExitCode = $LASTEXITCODE",
                 "$intuneMemberAssignmentExitCode = $LASTEXITCODE",
                 'Write-Host "    Assignment created" -ForegroundColor Green',
             ),
             (
-                "$existingSecurityMember = Invoke-ZspAz rest --method GET",
+                "$existingSecurityMember = Read-ZspGraphCollection",
                 "$securityMemberLookupExitCode = $LASTEXITCODE",
                 "$securityMemberAssignmentExitCode = $LASTEXITCODE",
                 'Write-Host "    Assignment created" -ForegroundColor Green',

@@ -731,3 +731,11 @@ workflow with group/application deletion by display name.
 ## License
 
 MIT License - See [LICENSE](LICENSE) for details.
+
+### Interrupted deployments and expiry
+
+Each deployment attempt resets validation before Azure mutation. The backup job defaults to 35 minutes. Set `-BackupJobDurationMinutes` explicitly when the access maximum is lower. Invalid combinations stop before deployment and produce degraded runtime readiness. Both publish paths stage the same reviewed files.
+
+Keep the deployment manifest private and serialize setup and cleanup. During Entra setup, `entra_partial` identifies a journaled deployment. If `entra_pending` is absent, preview cleanup with the original manifest, check each immutable ID and its live provenance, and use the existing cleanup procedure. Partial deployments cannot be adopted on retry. If a write is pending, stop. Preserve a private copy, reconcile the exact request against provider audit records and live ownership, and check for any granted role membership. Have an independent operator verify any returned object and client IDs and record the confirmed outcome in the private journal before removing the pending marker. If the outcome is uncertain, leave the marker in place. A name match alone is never authorization. Directory role activation is tenant-wide and is never automatically reversed.
+
+Delayed grant attempts use the original timezone-aware deadline. A missed deadline starts reconciliation of the potentially committed entitlement and earlier bundle entries. Ownership failures can leave a retained lock requiring the manual recovery procedure above.

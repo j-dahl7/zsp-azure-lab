@@ -354,6 +354,12 @@ class EndpointSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status"], "degraded")
         self.assertEqual(payload["checks"]["audit_logging"]["status"], "not_ready")
 
+    def test_backup_readiness_compares_declared_duration_with_maximum(self):
+        for maximum, status in ((5, 503), (34, 503), (35, 200)):
+            with patch.dict(os.environ, {"BACKUP_JOB_DURATION_MINUTES": "35", "MAX_ACCESS_DURATION_MINUTES": str(maximum)}):
+                response = function_app.health_check(FakeRequest(None))
+                self.assertEqual(response.status_code, status)
+
     def test_health_is_healthy_when_audit_logging_is_ready(self):
         response = function_app.health_check(FakeRequest(None))
 

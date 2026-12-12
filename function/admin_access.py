@@ -5,7 +5,8 @@ Handles adding/removing users to/from ZSP security groups.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from access_safety import require_future_deadline
 from msgraph.generated.models.reference_create import ReferenceCreate
 
 from access_safety import PreexistingEntitlementError, is_explicit_not_found
@@ -89,6 +90,7 @@ async def grant_admin_access(
                 f"User {user_id} is already a direct member of group {group_id}"
             )
 
+        require_future_deadline(expires_at)
         if not already_present:
             request_body = ReferenceCreate(
                 odata_id=f"https://graph.microsoft.com/v1.0/directoryObjects/{user_id}"
@@ -105,9 +107,7 @@ async def grant_admin_access(
                 group_id,
             )
 
-        expiry_value = expires_at or (
-            datetime.now(timezone.utc) + timedelta(minutes=duration_minutes)
-        ).isoformat()
+        expiry_value = expires_at
 
         logging.info(
             "User %s %s group %s, expires at %s",

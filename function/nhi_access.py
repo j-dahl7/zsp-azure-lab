@@ -5,9 +5,10 @@ Handles granting/revoking Azure RBAC role assignments for service principals.
 """
 
 import logging
+from datetime import datetime, timezone
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from access_safety import require_future_deadline
 from azure.mgmt.authorization.models import RoleAssignmentCreateParameters
 
 from client_lifecycle import authorization_client, in_worker_thread
@@ -178,6 +179,7 @@ def grant_nhi_access(
 
         created = owned_assignment is None
         assignment = owned_assignment
+        require_future_deadline(expires_at)
         if assignment is None:
             try:
                 assignment = auth_client.role_assignments.create(
@@ -228,9 +230,7 @@ def grant_nhi_access(
             # Durable lifecycle compensates only its pre-recorded deterministic ID.
             raise PermissionError("Azure role-assignment response did not match the admitted scope and assignment ID")
 
-        expiry_value = expires_at or (
-            datetime.now(timezone.utc) + timedelta(minutes=duration_minutes)
-        ).isoformat()
+        expiry_value = expires_at
         assignment_id = getattr(assignment, "id", None) or (
             f"{scope.rstrip('/')}/providers/Microsoft.Authorization/"
             f"roleAssignments/{assignment_name}"
