@@ -2,13 +2,15 @@
 
 <#
 .SYNOPSIS
-    Safely removes resources recorded by a ZSP lab deployment.
+    Checks Azure group identity and cleans up verified Entra objects.
 
 .DESCRIPTION
     Reads the deployment-generated .zsp-deployment.json manifest, verifies the
     active tenant/subscription, exact Azure resource-group ID and ownership
     tags, and every present Entra object's immutable identity and provenance
-    before the first delete. Cleanup is retryable and retains the manifest until
+    before the first delete. -DestroyAzureResources requires explicit -WhatIf.
+    Group tags cannot establish ownership of every child resource.
+    Entra cleanup is retryable and retains the manifest until
     every recorded Entra object and the Azure resource group are confirmed
     absent.
 #>
@@ -27,6 +29,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# The manifest has no complete child inventory. Refuse the entire combined
+# request before Graph changes, even if the Azure group is already absent.
+if ($DestroyAzureResources -and -not ($PSBoundParameters['WhatIf'] -and $WhatIfPreference)) {
+    throw 'Whole-group cleanup is preview only. Use -DestroyAzureResources with -WhatIf. No resources were deleted and the manifest was retained.'
+}
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 $PSNativeCommandUseErrorActionPreference = $false
 $OwnerMarker = 'nine-lives-zsp:azure:v1'
@@ -221,7 +228,7 @@ if (-not [string]::Equals([string]$account.id, [string]$manifest.subscription_id
     throw "Current subscription '$($account.id)' does not match manifest subscription '$($manifest.subscription_id)'."
 }
 
-# Azure ownership is verified before any Graph or Azure deletion.
+# Check Azure group identity before any Graph deletion.
 $existsText = Invoke-ZspAz group exists `
     --subscription $manifest.subscription_id `
     --name $manifest.resource_group_name `
@@ -341,11 +348,17 @@ if ($manifest.backup_service_principal_id) {
 }
 
 if ($WhatIfPreference) {
-    foreach ($target in $targets) {
-        $null = $PSCmdlet.ShouldProcess("$($target.Type) $($target.Id)", 'Delete exact provenance-verified Entra object')
+    if ($DestroyAzureResources) {
+        Write-Host "Recorded Azure group: $expectedResourceGroupId (present: $resourceGroupExists)"
+        Write-Warning 'Child ownership is unverified. Automatic resource-group deletion is disabled. Review resources, grants and charges with the subscription owner.'
+        foreach ($target in $targets) {
+            Write-Host "Present Entra object: $($target.Type) $($target.Id)"
+        }
     }
-    if ($DestroyAzureResources -and $resourceGroupExists) {
-        $null = $PSCmdlet.ShouldProcess($expectedResourceGroupId, 'Delete exact owner-tagged ZSP lab resource group')
+    else {
+        foreach ($target in $targets) {
+            $null = $PSCmdlet.ShouldProcess("$($target.Type) $($target.Id)", 'Delete exact provenance-verified Entra object')
+        }
     }
     Write-Host 'Cleanup preview completed; no resources or manifest files were changed.' -ForegroundColor Yellow
     return
@@ -363,10 +376,10 @@ foreach ($target in $targets) {
     }
 }
 if ($deleteDeclined) {
-    throw 'One or more exact Entra deletions were declined. Azure deletion was not started and the manifest was retained.'
+    throw 'One or more exact Entra deletions were declined. The manifest was retained.'
 }
 
-# Confirm exact Entra IDs are absent before an Azure resource-group delete.
+# Confirm exact Entra IDs are absent before considering receipt removal.
 if ($targets.Count -gt 0) {
     $remainingTargets = @($targets)
     for ($attempt = 1; $attempt -le 5 -and $remainingTargets.Count -gt 0; $attempt++) {
@@ -383,27 +396,12 @@ if ($targets.Count -gt 0) {
         }
     }
     if ($remainingTargets.Count -gt 0) {
-        throw 'One or more exact Entra objects still exist after delete requests. Azure deletion was not started and the manifest was retained.'
+        throw 'One or more exact Entra objects still exist after delete requests. The manifest was retained.'
     }
-}
-
-if ($DestroyAzureResources -and $resourceGroupExists) {
-    if (-not $PSCmdlet.ShouldProcess($expectedResourceGroupId, 'Delete exact owner-tagged ZSP lab resource group')) {
-        throw 'Azure resource-group deletion was declined. The manifest was retained.'
-    }
-    Invoke-ZspAz group delete `
-        --subscription $manifest.subscription_id `
-        --name $manifest.resource_group_name `
-        --yes `
-        --no-wait
-    $groupDeleteExitCode = $LASTEXITCODE
-    Assert-AzSucceeded -ExitCode $groupDeleteExitCode -Operation "Delete exact resource group '$expectedResourceGroupId'"
-    Write-Host 'Exact cleanup requests succeeded. The manifest was retained for asynchronous Azure deletion verification.' -ForegroundColor Green
-    return
 }
 
 if ($resourceGroupExists) {
-    Write-Warning 'Exact Entra cleanup completed, but the Function managed identity, its tenant-wide Graph grants (including Tier 0 role-management rights), Azure RBAC, and billable resources remain. Review -DestroyAzureResources for full owned-resource cleanup.'
+    Write-Warning 'Exact Entra cleanup completed. Check whether the Function managed identity, tenant-wide Graph grants (including Tier 0 role-management rights), Azure RBAC and billable resources remain. Automatic resource-group deletion is disabled.'
     Write-Host 'The owner-tagged Azure resource group and recovery manifest were retained.' -ForegroundColor Yellow
     return
 }

@@ -129,7 +129,7 @@ class ZspStaticSafetyTests(unittest.TestCase):
         ):
             self.assertIn(marker, deploy)
         for marker in (
-            "Azure ownership is verified before any Graph or Azure deletion",
+            "Check Azure group identity before any Graph deletion",
             "Get-GraphObjectByExactId",
             "nlzt-owner",
             "nlzt-deployment",
@@ -138,6 +138,7 @@ class ZspStaticSafetyTests(unittest.TestCase):
             self.assertIn(marker, cleanup)
         self.assertNotIn("2>$null", cleanup)
         self.assertNotIn("--display-name", cleanup)
+        self.assertNotRegex(cleanup, r"(?i)\bgroup\s+delete\b")
 
     def test_failure_paths_cannot_claim_a_validated_deployment(self) -> None:
         deploy = DEPLOY_LAB.read_text(encoding="utf-8-sig")
@@ -430,9 +431,14 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                     elif method == "PUT":
                         pass
                     elif method == "GET":
-                        print(json.dumps({"value": []}))
+                        group = state.get("entra_group")
+                        print(json.dumps({"value": [group] if group and "/groups?" in url else []}))
                     elif method == "DELETE":
-                        pass
+                        group = state.get("entra_group")
+                        if not group or url != "https://graph.microsoft.com/v1.0/groups/" + group["id"]:
+                            sys.exit(97)
+                        del state["entra_group"]
+                        save()
                     else:
                         sys.exit(98)
                 elif args[:3] == ["role", "assignment", "list"]:
@@ -568,7 +574,7 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
         self.assertEqual(retried_manifest["deployment_id"], deployment_id)
         self.assertEqual(retried_manifest["status"], "azure_deployed")
 
-    def test_cleanup_requires_live_tags_and_retains_state_until_absence(self) -> None:
+    def test_azure_cleanup_is_preview_only_and_independent_entra_cleanup_still_works(self) -> None:
         deployed = self._deploy_azure()
         self.assertEqual(deployed.returncode, 0, deployed.stderr + deployed.stdout)
 
@@ -583,7 +589,7 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
             "-ManifestPath",
             str(self.manifest_path),
             "-DestroyAzureResources",
-            "-Confirm:$false",
+            "-WhatIf",
         )
         self.assertNotEqual(collision.returncode, 0)
         self.assertIn("No resources were deleted", plain_process_output(collision))
@@ -592,31 +598,61 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
         )
 
         state["rg_owner"] = OWNER_MARKER
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        group_id = "77777777-7777-4777-8777-777777777777"
+        manifest.update(entra_partial=True, intune_admin_group_id=group_id)
+        self.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        receipt = self.manifest_path.read_bytes()
+        state["entra_group"] = {
+            "id": group_id, "displayName": "SG-Intune-Admins-ZSP",
+            "description": "[" + manifest["provenance_marker"] + "]",
+        }
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
-        cleanup = self._run_pwsh(
-            CLEANUP,
-            "-ConfirmProject",
-            PROJECT,
-            "-ManifestPath",
-            str(self.manifest_path),
-            "-DestroyAzureResources",
-            "-Confirm:$false",
-        )
-        self.assertEqual(cleanup.returncode, 0, cleanup.stderr + cleanup.stdout)
-        self.assertTrue(self.manifest_path.exists())
-        self.assertFalse(self._state()["rg_exists"])
+        arguments = ["-ConfirmProject", PROJECT, "-ManifestPath", str(self.manifest_path)]
+        self.log_path.write_text("", encoding="utf-8")
+        preview = self._run_pwsh(CLEANUP, *arguments, "-DestroyAzureResources", "-WhatIf")
+        self.assertEqual(preview.returncode, 0, preview.stderr + preview.stdout)
+        self.assertIn("Child ownership is unverified", plain_process_output(preview))
+        self.assertIn(group_id, preview.stdout)
+        self.assertTrue(any(call[:2] == ["group", "show"] for call in self._calls()))
+        self.assertTrue(all(call[:2] in (["account", "show"], ["group", "exists"], ["group", "show"])
+                            or call[:3] == ["rest", "--method", "GET"] for call in self._calls()))
+        self.assertEqual(self._state(), state)
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
 
-        verify = self._run_pwsh(
-            CLEANUP,
-            "-ConfirmProject",
-            PROJECT,
-            "-ManifestPath",
-            str(self.manifest_path),
-            "-DestroyAzureResources",
-            "-Confirm:$false",
-        )
+        for exists in (True, False):
+            with self.subTest(exists=exists):
+                state["rg_exists"] = exists
+                self.state_path.write_text(json.dumps(state), encoding="utf-8")
+                self.log_path.write_text("", encoding="utf-8")
+                switches = ["-Confirm:$false"] if exists else ["-Confirm:$false", "-WhatIf:$false"]
+                rejected = self._run_pwsh(CLEANUP, *arguments, "-DestroyAzureResources", *switches)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("preview only", plain_process_output(rejected))
+                self.assertEqual(self._calls(), [])
+                self.assertEqual(self._state(), state)
+                self.assertEqual(self.manifest_path.read_bytes(), receipt)
+
+        state["rg_exists"] = True
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+        cleanup = self._run_pwsh(CLEANUP, *arguments, "-Confirm:$false")
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr + cleanup.stdout)
+        self.assertNotIn("entra_group", self._state())
+        self.assertTrue(self._state()["rg_exists"])
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
+        self.assertIn("billable resources remain", plain_process_output(cleanup))
+        self.assertFalse(any(call[:2] == ["group", "delete"] for call in self._calls()))
+
+        # With the Azure group independently removed, a preview keeps the
+        # receipt. The existing exact-ID cleanup can still retire it.
+        self._write_state(rg_exists=False)
+        preview = self._run_pwsh(CLEANUP, *arguments, "-DestroyAzureResources", "-WhatIf")
+        self.assertEqual(preview.returncode, 0, preview.stderr + preview.stdout)
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
+        verify = self._run_pwsh(CLEANUP, *arguments, "-Confirm:$false")
         self.assertEqual(verify.returncode, 0, verify.stderr + verify.stdout)
         self.assertFalse(self.manifest_path.exists())
+        self.assertFalse(any(call[:2] == ["group", "delete"] for call in self._calls()))
 
     def test_smoke_matches_the_full_role_assignment_resource_id(self) -> None:
         assignment_name = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
@@ -785,10 +821,24 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
             "eastus",
             "-SkipFunctionDeploy",
             "-ConfirmLifecycleMigration",
+            "-AcceptTenantWideRoleManagement",
             "-ManifestPath",
             str(lab / ".zsp-deployment.json"),
             **extra_env,
         )
+
+    def test_permission_consent_and_effective_duration_precede_all_provider_calls(self):
+        result = self._run_pwsh(DEPLOY_LAB, "-ConfirmLifecycleMigration")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AcceptTenantWideRoleManagement", plain_process_output(result))
+        self.assertEqual(self._calls(), [])
+        self.manifest_path.write_text(json.dumps({"max_access_duration_minutes": 10,
+                                                  "backup_job_duration_minutes": 35}))
+        result = self._run_pwsh(DEPLOY_LAB, "-ConfirmLifecycleMigration",
+                                "-AcceptTenantWideRoleManagement", "-ManifestPath", str(self.manifest_path))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("BackupJobDurationMinutes", plain_process_output(result))
+        self.assertEqual(self._calls(), [])
 
     def test_smoke_failure_never_emits_or_records_validated_completion(self) -> None:
         lab = self._write_stubbed_lab(
