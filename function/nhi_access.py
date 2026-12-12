@@ -303,5 +303,5 @@ def revoke_nhi_access(
 
             # Authentication, authorization, throttling, and service failures are
             # genuine revoke failures and must be retried/alerted, not normalized.
-            logging.error("Failed to delete role assignment: %s", exc)
+            logging.error("Failed to delete role assignment: %s", type(exc).__name__)
             raise

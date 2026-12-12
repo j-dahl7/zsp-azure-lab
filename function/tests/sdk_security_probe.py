@@ -60,7 +60,8 @@ asyncio.run(verify_managed_graph_lifetime())
 bindings = {item.get_function_name(): item.get_bindings_dict()['bindings'] for item in function_app.app.get_functions()}
 assert 'access_lifecycle_orchestrator' not in bindings
 assert 'revocation_orchestrator' not in bindings
-assert any(item['type'] == 'orchestrationTrigger' for item in bindings['access_lifecycle_orchestrator_v2'])
+for version in ('v2', 'v3'):
+    assert any(item['type'] == 'orchestrationTrigger' for item in bindings[f'access_lifecycle_orchestrator_{version}'])
 route = next(item for item in bindings['access_status'] if item['type'] == 'httpTrigger')
 assert route['route'] == 'api/access-status/{instance_id}' and str(route['authLevel']).casefold() == 'function', repr(route)
 assert [str(method).upper() for method in route['methods']] == ['GET'], repr(route)

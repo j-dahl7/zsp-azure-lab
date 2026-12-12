@@ -70,6 +70,7 @@ param(
     [switch]$WaitForRevocation,
 
     [Parameter()]
+    [ValidateRange(1,1440)]
     [int]$TestDurationMinutes = 2
 )
 
@@ -118,6 +119,17 @@ if ($failed -gt 0) {
     Write-Host "Failed: $failed" -ForegroundColor Red
     Write-Host 'Health validation failed; no temporary privilege was requested.' -ForegroundColor Red
     exit 1
+}
+
+function Read-CheckedAssignments($Raw) {
+    $rows = ConvertFrom-Json -InputObject ($Raw -join [Environment]::NewLine) -NoEnumerate -ErrorAction Stop
+    if ($rows -isnot [array]) { throw 'Expected a complete role-assignment array.' }
+    foreach ($row in $rows) {
+        if ($row.id -isnot [string] -or [string]::IsNullOrWhiteSpace($row.id)) {
+            throw 'Malformed role-assignment row. Membership is unknown.'
+        }
+    }
+    return $rows
 }
 
 # Test 2: NHI Access endpoint
@@ -189,7 +201,7 @@ try {
     if ($assignmentListExitCode -ne 0) {
         throw "Azure role-assignment lookup failed with exit code $assignmentListExitCode."
     }
-    $assignments = $assignmentJson | ConvertFrom-Json
+    $assignments = Read-CheckedAssignments $assignmentJson
     $expectedAssignmentId = Normalize-ResourceId ([string]$assignmentId)
     $exactAssignments = @($assignments | Where-Object {
         -not [string]::IsNullOrWhiteSpace([string]$_.id) -and
@@ -251,7 +263,7 @@ if ($WaitForRevocation) {
         if ($assignmentListExitCode -ne 0) {
             throw "Azure revocation lookup failed with exit code $assignmentListExitCode."
         }
-        $assignments = $assignmentJson | ConvertFrom-Json
+        $assignments = Read-CheckedAssignments $assignmentJson
         $expectedAssignmentId = Normalize-ResourceId ([string]$assignmentId)
         $exactAssignments = @($assignments | Where-Object {
             -not [string]::IsNullOrWhiteSpace([string]$_.id) -and
@@ -273,7 +285,7 @@ if ($WaitForRevocation) {
     }
 }
 else {
-    Write-Host "`nTest 4: Skipped (use -WaitForRevocation to test)" -ForegroundColor Gray
+    Write-Warning 'Revocation was not verified. Follow the exact lifecycle and Azure assignment until removal is confirmed.'
 }
 
 # Summary

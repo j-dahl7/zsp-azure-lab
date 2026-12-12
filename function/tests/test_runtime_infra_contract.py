@@ -32,7 +32,14 @@ class RuntimeInfrastructureContractTests(unittest.TestCase):
     def test_rerun_emits_the_recorded_policy_and_exact_manifest_context(self):
         source=(ROOT/'scripts/Deploy-Lab.ps1').read_text()
         rerun=source.split('$safeRerunCommand =',1)[1].split('Write-Host $safeRerunCommand',1)[0]
-        for option in ('-ConfirmLifecycleMigration','-Location','-MaxAccessDurationMinutes','-ManifestPath'):
+        for option in ('-ConfirmLifecycleMigration','-AcceptTenantWideRoleManagement','-Location',
+                       '-MaxAccessDurationMinutes','-BackupJobDurationMinutes','-ManifestPath'):
             self.assertIn(option,rerun)
         self.assertIn("$PSBoundParameters.ContainsKey('MaxAccessDurationMinutes')",source)
         self.assertIn('max_access_duration_minutes',source)
+
+    def test_configuration_binds_the_approved_function_and_subscription_before_writes(self):
+        source=(ROOT/'scripts/Configure-Function.ps1').read_text()
+        self.assertLess(source.index('Get-OwnedFunctionOrigin'), source.index('appsettings set'))
+        self.assertEqual(source.count('--subscription $receipt.subscription_id'), 2)
+        self.assertIn('$receipt.backup_service_principal_id -ine $BackupSpObjectId', source)
