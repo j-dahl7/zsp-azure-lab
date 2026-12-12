@@ -106,6 +106,9 @@ param(
     [int]$BackupJobDurationMinutes = 35
 )
 
+if ($BackupJobDurationMinutes -lt 1 -or $BackupJobDurationMinutes -gt $MaxAccessDurationMinutes) {
+    throw 'BackupJobDurationMinutes must be positive and fit within MaxAccessDurationMinutes.'
+}
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 $PSNativeCommandUseErrorActionPreference = $false

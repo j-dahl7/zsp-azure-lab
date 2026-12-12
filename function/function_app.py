@@ -31,6 +31,7 @@ from audit import (
     require_audit_configuration,
 )
 from access_safety import (
+    GrantDeadlineError,
     PreexistingEntitlementError,
     RequestValidationError,
     build_admin_ownership_key,
@@ -808,6 +809,8 @@ def _access_lifecycle_saga(context: df.DurableOrchestrationContext, input_data: 
                 retry_options,
                 activity_payload,
             )
+            if isinstance(result, dict) and result.get("status") == "deadline_rejected":
+                raise GrantDeadlineError("Grant deadline missed. Reconciling exact entitlement.")
             grant_results.append(result)
             owned_revocations.append((revoke_activity, revoke_payload))
         except Exception as grant_error:
@@ -1110,6 +1113,9 @@ async def grant_admin_access_activity(activityPayload):
             preflight_recorded=True,
             expires_at=input_data["expires_at"],
         )
+    except GrantDeadlineError:
+        # A durable terminal result bypasses transient retries and enters compensation.
+        return {"status": "deadline_rejected"}
     except Exception as exc:
         await _log_failed_access_event(
             exc,
@@ -1183,6 +1189,9 @@ async def grant_nhi_access_activity(activityPayload):
             preflight_recorded=True,
             expires_at=input_data["expires_at"],
         )
+    except GrantDeadlineError:
+        # A durable terminal result bypasses transient retries and enters compensation.
+        return {"status": "deadline_rejected"}
     except Exception as exc:
         await _log_failed_access_event(
             exc,
@@ -1368,15 +1377,24 @@ def health_check(req: func.HttpRequest) -> func.HttpResponse:
     """Readiness check that fails when grants cannot be audited."""
 
     audit_status = audit_configuration_status()
-    ready = bool(audit_status["ready"])
+    try:
+        validate_duration(parse_positive_int_setting(
+            os.environ.get("BACKUP_JOB_DURATION_MINUTES"),
+            name="BACKUP_JOB_DURATION_MINUTES", default=35,
+        ), _maximum_access_duration())
+        schedule_ready = True
+    except (RequestValidationError, RuntimeError):
+        schedule_ready = False
+    ready = bool(audit_status["ready"]) and schedule_ready
     return func.HttpResponse(
         json.dumps({
             "status": "healthy" if ready else "degraded",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "version": "1.1.0",
             "checks": {
+                "backup_duration": {"status": "ready" if schedule_ready else "not_ready"},
                 "audit_logging": {
-                    "status": "ready" if ready else "not_ready",
+                    "status": "ready" if audit_status["ready"] else "not_ready",
                     "issues": audit_status["issues"],
                 }
             },

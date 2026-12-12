@@ -79,6 +79,10 @@ param(
     [int]$MaxAccessDurationMinutes = 480,
 
     [Parameter()]
+    [ValidateRange(1, 1440)]
+    [int]$BackupJobDurationMinutes = 35,
+
+    [Parameter()]
     [switch]$SkipFunctionDeploy,
 
     [Parameter()]
@@ -107,6 +111,9 @@ param(
     [string]$ExpectedBackupSpObjectId
 )
 
+if ($BackupJobDurationMinutes -lt 1 -or $BackupJobDurationMinutes -gt $MaxAccessDurationMinutes) {
+    throw 'BackupJobDurationMinutes must be positive and fit within MaxAccessDurationMinutes.'
+}
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Azure-Cli.ps1')
 # This gate precedes ALL changes, including settings that could alter old grants.
@@ -236,7 +243,7 @@ if ([int]$azureManifest.schema_version -ne 2 -or
 
 # Step 2: Create Entra ID Objects
 Write-Host "Step 2/7: Creating Entra ID objects..." -ForegroundColor Cyan
-$entraParameters = @{ ProjectName = $ProjectName }
+$entraParameters = @{ ProjectName = $ProjectName; ManifestPath = $deploymentManifestPath }
 $entraIdentityMap = @(
     @{ Parameter = 'ExpectedIntuneAdminGroupId'; Input = $ExpectedIntuneAdminGroupId; Field = 'intune_admin_group_id' },
     @{ Parameter = 'ExpectedSecurityReaderGroupId'; Input = $ExpectedSecurityReaderGroupId; Field = 'security_reader_group_id' },
@@ -310,6 +317,8 @@ Write-Host ""
 $provenanceMarker = "nine-lives-zsp:v1;tenant=$($config['ENTRA_TENANT_ID']);project=$ProjectName"
 $deploymentManifest = [ordered]@{
     schema_version                  = 2
+    attempt_id                      = $azureManifest.attempt_id
+    backup_job_duration_minutes      = $BackupJobDurationMinutes
     status                          = 'identities_configured'
     project_name                   = $ProjectName
     location                       = [string]$azureManifest.location
@@ -500,6 +509,7 @@ Write-Host "Step 5/7: Configuring Function App..." -ForegroundColor Cyan
     -LogAnalyticsWorkspaceId $config['LOG_ANALYTICS_WORKSPACE_CUSTOMER_ID'] `
     -DcrEndpoint $config['DCR_ENDPOINT_URL'] `
     -DceResourceId $dceId `
+    -BackupJobDurationMinutes $BackupJobDurationMinutes `
     -DcrRuleId $config['DCR_RULE_ID'] `
     -MaxAccessDurationMinutes $MaxAccessDurationMinutes
 
@@ -514,10 +524,45 @@ if (-not $SkipFunctionDeploy) {
 
     $functionDir = Join-Path $LabRoot "function"
 
-    # Deploy with Core Tools when available. A nonzero publish result is a hard
-    # failure; fallback is used only when Core Tools is not installed.
-    Push-Location $functionDir
+    $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+    $packageToken = "$PID-$([guid]::NewGuid().ToString('N'))"
+    $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $tempRoot "zsp-function-$packageToken"))
+    $zipPath = [System.IO.Path]::GetFullPath((Join-Path $tempRoot "zsp-function-$packageToken.zip"))
+    $expectedTempParent = $tempRoot.TrimEnd([char[]]'\/')
+    if (-not [string]::Equals(
+            [System.IO.Path]::GetDirectoryName($packageRoot),
+            $expectedTempParent,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or
+        -not [string]::Equals(
+            [System.IO.Path]::GetDirectoryName($zipPath),
+            $expectedTempParent,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw 'Refusing to create a Function package outside the operating-system temporary directory.'
+    }
+
+    # Package only reviewed runtime files. Never upload gitignored local
+    # settings, virtual environments, tests, caches, or arbitrary files.
+    $deploymentFiles = @(
+        'access_safety.py', 'admin_access.py', 'audit.py', 'client_lifecycle.py',
+        'function_app.py', 'nhi_access.py', 'security_boundaries.py', 'host.json',
+        'requirements.txt', 'pins.txt'
+    )
+    $pushed = $false
+    $staged = $false
     try {
+        $null = New-Item -ItemType Directory -Path $packageRoot
+        $staged = $true
+        foreach ($deploymentFile in $deploymentFiles) {
+            $sourcePath = Join-Path $functionDir $deploymentFile
+            if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+                throw "Required Function deployment file is missing: $deploymentFile"
+            }
+            Copy-Item -LiteralPath $sourcePath -Destination $packageRoot
+        }
+        Push-Location $packageRoot
+        $pushed = $true
         $funcCommand = Get-Command func -ErrorAction SilentlyContinue
         if ($funcCommand) {
             $publishOutput = & $funcCommand.Source azure functionapp publish $config['FUNCTION_APP_NAME'] --python 2>&1
@@ -538,66 +583,29 @@ if (-not $SkipFunctionDeploy) {
         else {
             Write-Host "  func CLI not available, using remote zip deployment..." -ForegroundColor Yellow
 
-            $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
-            $packageToken = "$PID-$([guid]::NewGuid().ToString('N'))"
-            $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $tempRoot "zsp-function-$packageToken"))
-            $zipPath = [System.IO.Path]::GetFullPath((Join-Path $tempRoot "zsp-function-$packageToken.zip"))
-            $expectedTempParent = $tempRoot.TrimEnd([char[]]'\/')
-            if (-not [string]::Equals(
-                    [System.IO.Path]::GetDirectoryName($packageRoot),
-                    $expectedTempParent,
-                    [System.StringComparison]::OrdinalIgnoreCase
-                ) -or
-                -not [string]::Equals(
-                    [System.IO.Path]::GetDirectoryName($zipPath),
-                    $expectedTempParent,
-                    [System.StringComparison]::OrdinalIgnoreCase
-                )) {
-                throw 'Refusing to create a Function package outside the operating-system temporary directory.'
-            }
+            Compress-Archive -Path (Join-Path $packageRoot '*') -DestinationPath $zipPath -Force
 
-            # Package only reviewed runtime files. Never upload gitignored local
-            # settings, virtual environments, tests, caches, or arbitrary files.
-            $deploymentFiles = @(
-                'access_safety.py', 'admin_access.py', 'audit.py', 'client_lifecycle.py',
-                'function_app.py', 'nhi_access.py', 'security_boundaries.py', 'host.json',
-                'requirements.txt', 'pins.txt'
-            )
-            try {
-                $null = New-Item -ItemType Directory -Path $packageRoot
-                foreach ($deploymentFile in $deploymentFiles) {
-                    $sourcePath = Join-Path $functionDir $deploymentFile
-                    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
-                        throw "Required Function deployment file is missing: $deploymentFile"
-                    }
-                    Copy-Item -LiteralPath $sourcePath -Destination $packageRoot
-                }
-                Compress-Archive -Path (Join-Path $packageRoot '*') -DestinationPath $zipPath -Force
-
-                Invoke-ZspAz functionapp deployment source config-zip `
-                    --resource-group $config['RESOURCE_GROUP_NAME'] `
-                    --name $config['FUNCTION_APP_NAME'] `
-                    --src $zipPath `
-                    --build-remote true `
-                    --output none
-                $zipDeployExitCode = $LASTEXITCODE
-                if ($zipDeployExitCode -ne 0) {
-                    throw "Remote zip deployment failed with Azure CLI exit code $zipDeployExitCode."
-                }
-                Write-Host '  Remote zip deployment completed successfully' -ForegroundColor Green
+            Invoke-ZspAz functionapp deployment source config-zip `
+                --resource-group $config['RESOURCE_GROUP_NAME'] `
+                --name $config['FUNCTION_APP_NAME'] `
+                --src $zipPath `
+                --build-remote true `
+                --output none
+            $zipDeployExitCode = $LASTEXITCODE
+            if ($zipDeployExitCode -ne 0) {
+                throw "Remote zip deployment failed with Azure CLI exit code $zipDeployExitCode."
             }
-            finally {
-                if (Test-Path -LiteralPath $zipPath) {
-                    Remove-Item -LiteralPath $zipPath -Force
-                }
-                if (Test-Path -LiteralPath $packageRoot -PathType Container) {
-                    Remove-Item -LiteralPath $packageRoot -Recurse -Force
-                }
-            }
+            Write-Host '  Remote zip deployment completed successfully' -ForegroundColor Green
         }
     }
     finally {
-        Pop-Location
+        if ($pushed) { Pop-Location }
+        if ($staged -and (Test-Path -LiteralPath $zipPath)) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        if ($staged -and (Test-Path -LiteralPath $packageRoot -PathType Container)) {
+            Remove-Item -LiteralPath $packageRoot -Recurse -Force
+        }
     }
 }
 else {

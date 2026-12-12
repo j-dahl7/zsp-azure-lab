@@ -82,21 +82,39 @@ Write-Host "Granting permissions to Function App managed identity..." -Foregroun
 
 # Get Microsoft Graph service principal
 Write-Host "  Looking up Microsoft Graph service principal..." -ForegroundColor Cyan
-$msgraph = Invoke-ZspAz ad sp show --id $MsGraphAppId --output json 2>$null | ConvertFrom-Json
-
-if (-not $msgraph) {
-    throw "Could not find Microsoft Graph service principal"
-}
+$msgraph = Invoke-ZspAzJson -Arguments @('ad','sp','show','--id',$MsGraphAppId,'--output','json')
+$uuidPattern = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+if ($msgraph.appId -ine $MsGraphAppId -or [string]$msgraph.id -notmatch $uuidPattern -or
+    $FunctionAppPrincipalId -notmatch $uuidPattern) { throw 'Invalid Graph or Function identity.' }
 $msgraphObjectId = $msgraph.id
-Write-Host "    Found: $msgraphObjectId" -ForegroundColor Green
 
-# Grant GroupMember.ReadWrite.All
-Write-Host "  Granting GroupMember.ReadWrite.All..." -ForegroundColor Cyan
-$existingGroupPerm = Invoke-ZspAz rest --method GET `
-    --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$FunctionAppPrincipalId/appRoleAssignments" `
-    --output json 2>$null | ConvertFrom-Json
+function Read-ExactRbac([string]$Scope,[string]$Role,[string]$RoleId) {
+    $raw = Invoke-ZspAzText -Arguments @('role','assignment','list','--assignee',$FunctionAppPrincipalId,
+        '--scope',$Scope,'--role',$Role,'--output','json')
+    $rows = $raw | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+    if ($rows -isnot [array]) { throw 'Expected a complete Azure role list.' }
+    foreach ($row in $rows) {
+        if ($row.principalId -ine $FunctionAppPrincipalId -or $row.scope -ine $Scope -or
+            ([string]$row.roleDefinitionId).Split('/')[-1] -ine $RoleId) {
+            throw 'Unexpected principal, scope or role in Azure assignment list.'
+        }
+    }
+    return $rows
+}
 
-$hasGroupPerm = $existingGroupPerm.value | Where-Object { $_.appRoleId -eq $GroupMemberReadWriteAllId }
+# Resolve every inventory before the first grant. An unresolved lookup is fatal.
+$existingGroupPerm = Read-ZspGraphCollection "https://graph.microsoft.com/v1.0/servicePrincipals/$FunctionAppPrincipalId/appRoleAssignments"
+foreach ($grant in $existingGroupPerm.value) {
+    if ($grant.principalId -ine $FunctionAppPrincipalId -or [string]$grant.resourceId -notmatch $uuidPattern -or
+        [string]$grant.appRoleId -notmatch $uuidPattern) { throw 'Malformed app role assignment.' }
+}
+$existingRbac = @(Read-ExactRbac $ResourceGroupId 'User Access Administrator' $UserAccessAdminRoleId)
+if ($DcrScope) {
+    $existingMonitor = @(Read-ExactRbac $DcrScope 'Monitoring Metrics Publisher' '3913510d-42f4-4e42-8a64-420c390055eb')
+}
+$hasGroupPerm = $existingGroupPerm.value | Where-Object {
+    $_.principalId -eq $FunctionAppPrincipalId -and $_.resourceId -eq $msgraphObjectId -and $_.appRoleId -eq $GroupMemberReadWriteAllId
+}
 
 if ($hasGroupPerm) {
     Write-Host "    Already granted" -ForegroundColor Green
@@ -157,7 +175,7 @@ if ($legacyAssignments.Count) {
 # In production, prefer PIM for Groups or Entra Entitlement Management, which
 # provide the same just-in-time membership without a standing grant of this scope.
 Write-Host "  Granting RoleManagement.ReadWrite.Directory..." -ForegroundColor Cyan
-$hasRoleMgmtPerm = $existingGroupPerm.value | Where-Object { $_.appRoleId -eq $RoleManagementReadWriteDirectoryId }
+$hasRoleMgmtPerm = $existingGroupPerm.value | Where-Object { $_.principalId -eq $FunctionAppPrincipalId -and $_.resourceId -eq $msgraphObjectId -and $_.appRoleId -eq $RoleManagementReadWriteDirectoryId }
 
 if ($hasRoleMgmtPerm) {
     Write-Host "    Already granted" -ForegroundColor Green
@@ -192,12 +210,6 @@ else {
 
 # Grant User Access Administrator RBAC role on resource group
 Write-Host "  Granting User Access Administrator on resource group..." -ForegroundColor Cyan
-$existingRbac = Invoke-ZspAz role assignment list `
-    --assignee $FunctionAppPrincipalId `
-    --scope $ResourceGroupId `
-    --role "User Access Administrator" `
-    --output json 2>$null | ConvertFrom-Json
-
 if ($existingRbac -and $existingRbac.Count -gt 0) {
     Write-Host "    Already granted" -ForegroundColor Green
 }
@@ -227,12 +239,6 @@ else {
 # Grant Monitoring Metrics Publisher on DCR (for audit log ingestion)
 if ($DcrScope) {
     Write-Host "  Granting Monitoring Metrics Publisher on DCR..." -ForegroundColor Cyan
-    $existingMonitor = Invoke-ZspAz role assignment list `
-        --assignee $FunctionAppPrincipalId `
-        --scope $DcrScope `
-        --role "Monitoring Metrics Publisher" `
-        --output json 2>$null | ConvertFrom-Json
-
     if ($existingMonitor -and $existingMonitor.Count -gt 0) {
         Write-Host "    Already granted" -ForegroundColor Green
     }

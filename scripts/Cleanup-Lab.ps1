@@ -59,10 +59,11 @@ function Get-GraphObjectByExactId {
         [Parameter(Mandatory)][string]$Select
     )
 
+    if ($ObjectId -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'Invalid object ID.' }
     $encodedFilter = [System.Uri]::EscapeDataString("id eq '$ObjectId'")
     $encodedSelect = [System.Uri]::EscapeDataString($Select)
     $responseJson = Invoke-ZspAz rest --method GET `
-        --url "https://graph.microsoft.com/v1.0/$EntitySet?`$filter=$encodedFilter&`$select=$encodedSelect" `
+        --url "https://graph.microsoft.com/v1.0/${EntitySet}?`$filter=$encodedFilter&`$select=$encodedSelect" `
         --output json
     $lookupExitCode = $LASTEXITCODE
     Assert-AzSucceeded -ExitCode $lookupExitCode -Operation "Read exact $EntitySet object '$ObjectId'"
@@ -72,13 +73,13 @@ function Get-GraphObjectByExactId {
     catch {
         throw "Microsoft Graph returned invalid JSON while reading '$ObjectId'."
     }
-    if ($response.PSObject.Properties.Name -notcontains 'value') {
+    if ($response.value -isnot [array] -or $response.PSObject.Properties.Name -contains '@odata.nextLink') {
         throw "Microsoft Graph response for '$ObjectId' has no value collection."
     }
     $matches = @($response.value | Where-Object {
         [string]::Equals([string]$_.id, $ObjectId, [System.StringComparison]::OrdinalIgnoreCase)
     })
-    if ($matches.Count -gt 1) {
+    if ($matches.Count -gt 1 -or $matches.Count -ne $response.value.Count) {
         throw "Microsoft Graph returned duplicate exact-ID matches for '$ObjectId'."
     }
     if ($matches.Count -eq 0) {
@@ -113,7 +114,7 @@ function Assert-OwnedGroup {
     catch {
         throw "Microsoft Graph returned invalid membership JSON for group '$ObjectId'."
     }
-    if ($members.PSObject.Properties.Name -notcontains 'value') {
+    if ($members.value -isnot [array] -or $members.PSObject.Properties.Name -contains '@odata.nextLink') {
         throw "Unable to verify membership for group '$ObjectId'."
     }
     if (@($members.value).Count -gt 0) {
@@ -183,7 +184,20 @@ $presentEntraFieldCount = @(
         -not [string]::IsNullOrWhiteSpace([string]$manifest.($_))
     }
 ).Count
-if ($presentEntraFieldCount -notin @(0, $entraFields.Count)) {
+if ($manifest.entra_pending) {
+    throw 'Entra write outcome unknown. Reconcile the exact object and operation manually before cleanup.'
+}
+if ($manifest.entra_partial) {
+    if ($manifest.entra_partial -isnot [bool] -or $manifest.status -ne 'azure_deployed' -or
+        $presentEntraFieldCount -notin @(0,1,2,4,5) -or
+        ($manifest.security_reader_group_id -and -not $manifest.intune_admin_group_id) -or
+        ($manifest.backup_app_object_id -and -not $manifest.security_reader_group_id) -or
+        ([bool]$manifest.backup_app_object_id -ne [bool]$manifest.backup_service_principal_app_id) -or
+        ($manifest.backup_service_principal_id -and -not $manifest.backup_app_object_id)) {
+        throw 'Invalid partial Entra journal. Reconciliation required.'
+    }
+}
+elseif ($presentEntraFieldCount -notin @(0, $entraFields.Count)) {
     throw 'Cleanup manifest contains a partial Entra identity set.'
 }
 if ([string]$manifest.status -notin @('planned', 'azure_deployed') -and
@@ -245,7 +259,7 @@ if ($resourceGroupExists) {
 }
 
 $targets = @()
-if ($presentEntraFieldCount -eq $entraFields.Count) {
+if ($manifest.intune_admin_group_id) {
     $intuneGroup = Get-GraphObjectByExactId `
         -EntitySet groups `
         -ObjectId ([string]$manifest.intune_admin_group_id) `
@@ -264,6 +278,8 @@ if ($presentEntraFieldCount -eq $entraFields.Count) {
         }
     }
 
+}
+if ($manifest.security_reader_group_id) {
     $securityGroup = Get-GraphObjectByExactId `
         -EntitySet groups `
         -ObjectId ([string]$manifest.security_reader_group_id) `
@@ -282,6 +298,8 @@ if ($presentEntraFieldCount -eq $entraFields.Count) {
         }
     }
 
+}
+if ($manifest.backup_app_object_id) {
     $expectedApplicationName = "$($manifest.project_name)-backup-sp"
     $application = Get-GraphObjectByExactId `
         -EntitySet applications `
@@ -302,6 +320,8 @@ if ($presentEntraFieldCount -eq $entraFields.Count) {
         }
     }
 
+}
+if ($manifest.backup_service_principal_id) {
     $servicePrincipal = Get-GraphObjectByExactId `
         -EntitySet servicePrincipals `
         -ObjectId ([string]$manifest.backup_service_principal_id) `
