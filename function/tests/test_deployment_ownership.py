@@ -367,7 +367,7 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                 elif args[:3] == ["ad", "signed-in-user", "show"]:
                     print("33333333-3333-4333-8333-333333333333")
                 elif args[:2] == ["resource", "show"]:
-                    print(json.dumps({"id": option("--ids"), "properties": {"defaultHostName": "zsp-lab-gw-mock.azurewebsites.net"}}))
+                    print(json.dumps({"id": option("--ids"), "identity": {"principalId": "44444444-4444-4444-8444-444444444444"}, "properties": {"defaultHostName": "zsp-lab-gw-mock.azurewebsites.net"}}))
                 elif args[:2] == ["group", "exists"]:
                     print("true" if state["rg_exists"] else "false")
                 elif args[:2] == ["group", "show"]:
@@ -626,6 +626,8 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
             f"roleAssignments/{assignment_name}"
         )
         self.manifest_path.write_text(json.dumps({
+            "function_app_id": f"{RESOURCE_GROUP_ID}/providers/Microsoft.Web/sites/{STUB_FUNCTION_APP}",
+            "function_app_principal_id": "44444444-4444-4444-8444-444444444444",
             "schema_version": 2, "status": "validated", "azure_owner_marker": OWNER_MARKER,
             "deployment_id": "66666666-6666-4666-8666-666666666666", "tenant_id": TENANT_ID,
             "subscription_id": SUBSCRIPTION_ID, "resource_group_name": RESOURCE_GROUP,
