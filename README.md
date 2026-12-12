@@ -182,6 +182,9 @@ learning how it works, start there.
   the two directory roles, and create Azure role assignments
 - Log Analytics Contributor and Monitoring Contributor capabilities used for
   the custom table/DCR, whether supplied directly or through a broader lab role
+- Permission to configure diagnostic settings and create the workspace lock.
+  Assign someone independent of the Function to review the evidence, retire
+  grants and manage the lock. Budget for ingestion, retention and export.
 
 Use a dedicated lab tenant/subscription. The deployment creates privileged
 role-assignable groups, an app/service principal, directory-role assignments,
@@ -209,14 +212,41 @@ of the Function identity's standing rights. Without it the deployment stops
 before any provider calls. Plan manual Azure cleanup and assign a cost owner
 before provisioning. The cleanup helper cannot delete the resource group.
 
+Read these consequences before passing the required `-AcceptEvidenceProtection`
+switch to either deployment script.
+
+- The vault enables [purge protection](https://learn.microsoft.com/en-us/azure/key-vault/general/key-vault-recovery).
+  Once enabled it cannot be switched off. The lab's seven-day recovery
+  interval is set at creation. After deletion the name remains reserved and
+  even an administrator cannot force an early purge. Review existing vaults
+  before upgrading. This also applies to reruns.
+- The deployment routes [vault AuditEvent](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-keyvault-vaults-logs),
+  [target blob reads, writes and deletes](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-storage-storageaccounts-blobservices-logs)
+  and [FunctionAppLogs](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-web-sites-logs)
+  to the lab workspace. Restrict log readers. Usage and identifiers may be
+  sensitive. Application Insights can record overlapping telemetry. Check
+  actual ingestion after authorized test events. Configuration readback
+  alone cannot prove delivery.
+- `-AuditRetentionDays` sets the workspace default and `ZSPAudit_CL` analytics
+  retention to 90 days on new deployments. Choose 30, 90, 180 or 365. Prior
+  settings are preserved on rerun and shorter periods are refused. Existing
+  overrides on other tables still apply. Check [retention and billing](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/data-retention-configure)
+  for the subscription. Ingestion and extended retention may incur charges
+  even for a short lab.
+- A workspace-only [CanNotDelete lock](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/lock-resources)
+  prevents accidental workspace and containing group deletion. It permits
+  changes and cannot guarantee immutable logs. Broad locks can obstruct
+  temporary assignment removal. Export required records independently and
+  verify the copy before an authorized owner considers removing this lock.
+
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "zsp-lab" -Location "eastus" -MaxAccessDurationMinutes 480
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection -ProjectName "zsp-lab" -Location "eastus" -MaxAccessDurationMinutes 480
 ```
 
 Or with custom settings:
 
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "my-zsp" -Location "westus2"
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection -ProjectName "my-zsp" -Location "westus2"
 ```
 
 The script:
@@ -237,6 +267,7 @@ execution.
 
 Current deployment parameters include `-ProjectName`, `-Location`,
 `-ConfirmLifecycleMigration`, `-AcceptTenantWideRoleManagement`,
+`-AcceptEvidenceProtection`, `-AuditRetentionDays`,
 `-BackupJobDurationMinutes` (1 through the effective maximum, default 35),
 `-MaxAccessDurationMinutes` (5–1440; default 480),
 `-SkipFunctionDeploy`, `-SkipTest`, `-ManifestPath`, and the four optional
@@ -292,7 +323,7 @@ deployment that reuses already-owned, provenance-marked Entra objects, supply
 all four IDs:
 
 ```powershell
-./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -ProjectName "zsp-lab" `
+./scripts/Deploy-Lab.ps1 -ConfirmLifecycleMigration -AcceptTenantWideRoleManagement -AcceptEvidenceProtection -ProjectName "zsp-lab" `
   -ExpectedIntuneAdminGroupId "<group-object-id>" `
   -ExpectedSecurityReaderGroupId "<group-object-id>" `
   -ExpectedBackupAppObjectId "<application-object-id-not-client-id>" `
@@ -461,6 +492,7 @@ zsp-azure-lab/
 ├── scripts/
 │   ├── Deploy-Lab.ps1        # Main deployment script
 │   ├── Deploy-Azure.ps1      # Bicep deployment
+│   ├── Retire-GatewayPermissions.ps1 # Preview and retire reviewed direct assignments
 │   ├── Setup-EntraID.ps1     # Entra ID objects
 │   ├── Grant-Permissions.ps1 # Graph API permissions
 │   ├── Configure-Function.ps1# Function settings
@@ -570,6 +602,14 @@ The deployment name remains deterministic, and soft-deleted vault names remain
 reserved during retention. Use an explicitly reviewed recovery or a different
 project name; cleanup never purges a vault automatically. Project names must
 start with a lowercase letter and cannot contain adjacent or trailing hyphens.
+
+New deployments shorten the vault and storage prefixes before appending the
+full 13-character resource-group suffix. Global availability still needs a
+check. Keep the private manifest. Existing groups with older receipts retain
+their original names (including the Durable host storage account), even if
+the suffix was shorter. Never change `naming_version` or point a new task hub
+at existing work. For a name conflict, stop and reconcile the original
+deployment rather than adopting or replacing a resource.
 
 The manifest records the access-duration policy and exact Function identity.
 Reruns preserve the recorded maximum and backup durations unless explicitly changed and
@@ -699,6 +739,61 @@ every active group membership and RBAC grant, and confirm the two privileged
 groups have no direct members. Deleting the Function while revocation timers
 are outstanding can strand privilege.
 
+### Retire the gateway first
+
+For a configured deployment, suspend the backup schedule and block new
+requests while leaving revocation workers running. Confirm all histories,
+including retries and failed or ambiguous grants, have drained. Check both
+groups and the backup principal independently. Preserve audit records and
+the private manifest, then stop the Function and keep it stopped. Serialize
+retirement with all deployments and role changes. Disable automatic restarts.
+
+The operator needs complete subscription visibility, access to the relevant
+Graph collections, permission to [remove app roles](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-delete-approleassignedto?view=graph-rest-1.0)
+and permission to [remove role assignments by ID](https://learn.microsoft.com/en-us/rest/api/authorization/role-assignments/delete-by-id?view=rest-authorization-2022-04-01).
+Use the same private `-ManifestPath` on every call if it differs from the
+default. Preview without changing anything.
+
+```powershell
+$plan = ./scripts/Retire-GatewayPermissions.ps1 -ConfirmProject "zsp-lab"
+$plan.PrincipalId
+$plan.Assignments | Format-List *
+$plan.ReviewedSha256
+```
+
+Match every returned ID, role, principal and scope to deployment and audit
+records. Verify the two Graph application roles, both conditional delegations,
+DCR publisher and three host storage assignments as applicable. A matching
+condition alone cannot prove who created an assignment. Resolve missing or
+unexpected entries, legacy permissions, incomplete receipts and untagged
+targets independently. Do not redeploy to create retirement evidence.
+
+Only after approval, enter the reviewed digest when prompted. This removes
+the gateway's ability to grant, audit and revoke. The command cannot prove
+that every workflow has drained.
+
+```powershell
+./scripts/Retire-GatewayPermissions.ps1 -ConfirmProject "zsp-lab" -Execute -ConfirmDrained -ReviewedSha256 (Read-Host "Reviewed SHA-256")
+```
+
+The helper rechecks the exact remaining inventory before each removal and
+checks for an empty result afterward. It never deletes the resource group
+or clears the manifest. A lost response, delayed propagation or changed
+assignment stops the operation. Save the results privately and investigate
+before making a fresh preview of any remaining grants. Verify again after
+propagation and account for previously issued tokens.
+
+```powershell
+./scripts/Retire-GatewayPermissions.ps1 -ConfirmProject "zsp-lab" -VerifyOnly
+```
+
+Verification covers directly assigned app roles and direct Azure RBAC in
+the recorded subscription. Check inherited, group-based, cross-subscription,
+directory and legacy access separately. A previously removed host or missing
+receipt requires independent review against the original immutable IDs.
+
+### Clean up Entra objects
+
 Preview exact-ID cleanup using the deployment-generated manifest:
 
 ```powershell
@@ -714,7 +809,9 @@ anything and never falls back to display-name discovery. If the recorded
 resource group exists with missing or changed ownership tags, cleanup fails
 before any Entra or Azure delete.
 
-Remove the manifest-recorded Entra groups, application, and service principal:
+With the group present, a live cleanup of a configured deployment also
+requires the gateway verification above to succeed. After review, remove
+the manifest-recorded Entra groups, application, and service principal.
 
 ```powershell
 ./scripts/Cleanup-Lab.ps1 -ConfirmProject "zsp-lab"
@@ -738,9 +835,12 @@ dependency, outstanding revocation, managed identity, tenant-wide Graph grant,
 Azure RBAC assignment and ongoing charge. Preserve the Function until all
 access revocations are verified. Stop if any ownership or dependency is unclear.
 
-After the owners confirm independent Azure cleanup, the Entra-only path
-can remove the receipt when the recorded group and all recorded Entra IDs
-are absent. The preview always retains the receipt.
+After independent Azure cleanup, configured deployments retain the receipt
+for a final review of permissions, exported evidence, the workspace lock,
+vault recovery and billing. Archive it privately. A partial deployment
+without a recorded gateway principal can remove its receipt after the
+recorded group and all recorded Entra IDs are absent. Preview always retains
+the receipt.
 
 Cleanup parameters are mandatory `-ConfirmProject`, optional `-ManifestPath`,
 `-DestroyAzureResources`, and PowerShell's common `-WhatIf`. Never replace this

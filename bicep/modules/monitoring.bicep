@@ -8,6 +8,8 @@ param projectName string
 
 @description('Azure region')
 param location string
+@allowed([30, 90, 180, 365])
+param auditRetentionDays int = 90
 
 @description('Tags for all resources')
 param tags object = {}
@@ -28,10 +30,21 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
     sku: {
       name: 'PerGB2018'
     }
-    retentionInDays: 30
+    retentionInDays: auditRetentionDays
     features: {
       enableLogAccessUsingOnlyResourcePermissions: true
     }
+  }
+}
+
+// Deliberately scoped only to the audit workspace. A resource group lock
+// would also prevent the gateway from revoking temporary role assignments.
+resource auditLock 'Microsoft.Authorization/locks@2020-05-01' = {
+  name: 'zsp-protect-audit-workspace'
+  scope: logAnalytics
+  properties: {
+    level: 'CanNotDelete'
+    notes: 'Retain audit evidence. Review and export required records before independent retirement.'
   }
 }
 

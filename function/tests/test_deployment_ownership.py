@@ -411,6 +411,12 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                         "functionAppUrl": value(f"https://{project}-gw-{unique}.azurewebsites.net"),
                         "functionAppId": value(f"{rg_id}/providers/Microsoft.Web/sites/{project}-gw-{unique}"),
                         "functionAppPrincipalId": value("44444444-4444-4444-8444-444444444444"),
+                        "hostStorageId": value(f"{rg_id}/providers/Microsoft.Storage/storageAccounts/zsphost"),
+                        "hostRoleAssignments": value([
+                            {"role": role, "id": f"{rg_id}/providers/Microsoft.Storage/storageAccounts/zsphost/providers/Microsoft.Authorization/roleAssignments/{role}"}
+                            for role in ("b7e6dc6d-f1e8-4753-8033-0f276bb0955b", "974c5e8b-45b9-4653-ba55-5f855dd0fb88",
+                                         "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3")
+                        ]),
                         "keyVaultId": value(f"{rg_id}/providers/Microsoft.KeyVault/vaults/{project}-kv"),
                         "keyVaultName": value(f"{project}-kv"),
                         "storageAccountId": value(f"{rg_id}/providers/Microsoft.Storage/storageAccounts/zsptest"),
@@ -430,6 +436,21 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                         print(json.dumps({"properties": {"immutableId": "dcr-mock"}}))
                     elif method == "PUT":
                         pass
+                    elif method == "GET" and url.startswith("https://management.azure.com/"):
+                        rid = url.split("management.azure.com", 1)[1].split("?")[0]
+                        workspace = f"/subscriptions/{subscription}/resourceGroups/zsp-lab-rg/providers/Microsoft.OperationalInsights/workspaces/zsp-lab-logs"
+                        props = {"retentionInDays": int(os.environ.get("MOCK_RETENTION", "90"))}
+                        if "/vaults/" in rid:
+                            props = {"softDeleteRetentionInDays": 7, "enablePurgeProtection": True}
+                        if "/locks/" in rid:
+                            props = {"level": "CanNotDelete"}
+                        if "/diagnosticSettings/" in rid:
+                            categories = {"zsp-vault-audit": ["AuditEvent"], "zsp-function-audit": ["FunctionAppLogs"],
+                                          "zsp-blob-audit": ["StorageRead", "StorageWrite", "StorageDelete"]}[rid.split("/")[-1]]
+                            props = {"workspaceId": workspace, "logs": [{"category": c, "enabled": True} for c in categories]}
+                        if os.environ.get("MOCK_BREAK") in props:
+                            props[os.environ["MOCK_BREAK"]] = None
+                        print(json.dumps({"id": rid, "properties": props}))
                     elif method == "GET":
                         group = state.get("entra_group")
                         print(json.dumps({"value": [group] if group and "/groups?" in url else []}))
@@ -506,6 +527,7 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
     def _deploy_azure(self, **extra_env: str) -> subprocess.CompletedProcess:
         return self._run_pwsh(
             DEPLOY_AZURE,
+            "-AcceptEvidenceProtection",
             "-ProjectName",
             PROJECT,
             "-Location",
@@ -822,12 +844,52 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
             "-SkipFunctionDeploy",
             "-ConfirmLifecycleMigration",
             "-AcceptTenantWideRoleManagement",
+            "-AcceptEvidenceProtection",
             "-ManifestPath",
             str(lab / ".zsp-deployment.json"),
             **extra_env,
         )
 
+    def test_reject_unverified_protection_readback(self):
+        for change in ('level', 'retentionInDays', 'logs', 'enablePurgeProtection', 'workspaceId'):
+            with self.subTest(change=change):
+                self._write_state(rg_exists=False)
+                self.manifest_path.unlink(missing_ok=True)
+                result = self._deploy_azure(MOCK_BREAK=change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(self.manifest_path.exists())
+                self.assertNotIn('deployed with verified provenance', result.stdout)
+
+    def test_legacy_naming_and_retention_are_preserved(self):
+        deployed = self._deploy_azure()
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        receipt = json.loads(self.manifest_path.read_text())
+        self.assertEqual(receipt.pop('naming_version'), 2)
+        self.assertEqual(receipt['audit_retention_days'], 90)
+        self.assertEqual(len(receipt['host_role_assignments']), 3)
+        self.manifest_path.write_text(json.dumps(receipt))
+        rerun = self._deploy_azure()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertEqual(json.loads(self.manifest_path.read_text())['naming_version'], 1)
+        calls = [call for call in self._calls() if call[:3] == ['deployment', 'sub', 'create']]
+        self.assertIn('legacyNames=false', calls[0])
+        self.assertIn('legacyNames=true', calls[1])
+
+    def test_existing_longer_retention_refuses_deployment_before_any_mutation(self):
+        deployed = self._deploy_azure()
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        previous = self.manifest_path.read_bytes()
+        rerun = self._deploy_azure(MOCK_RETENTION="365")
+        self.assertNotEqual(rerun.returncode, 0)
+        self.assertIn('Existing audit retention', plain_process_output(rerun))
+        self.assertEqual(previous, self.manifest_path.read_bytes())
+        self.assertEqual(sum(call[:3] == ['deployment', 'sub', 'create'] for call in self._calls()), 1)
+
     def test_permission_consent_and_effective_duration_precede_all_provider_calls(self):
+        result = self._run_pwsh(DEPLOY_LAB, "-ConfirmLifecycleMigration", "-AcceptTenantWideRoleManagement")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AcceptEvidenceProtection", plain_process_output(result))
+        self.assertEqual(self._calls(), [])
         result = self._run_pwsh(DEPLOY_LAB, "-ConfirmLifecycleMigration")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("AcceptTenantWideRoleManagement", plain_process_output(result))

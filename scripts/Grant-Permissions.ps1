@@ -181,19 +181,6 @@ if (@(Read-ExactRbac $ResourceGroupId 'User Access Administrator' $UserAccessAdm
     throw 'Legacy group-wide User Access Administrator remains. Drain active access and review its exact assignment independently.'
 }
 
-# Each target is limited to the backup identity and its own supported roles.
-# Write conditions inspect the request. Delete conditions inspect the assignment.
-function Get-GrantCondition([string]$roles) {
-    $checks = foreach ($action in @('write','delete')) {
-        $source = if ($action -eq 'write') { '@Request' } else { '@Resource' }
-        $field = "$source[Microsoft.Authorization/roleAssignments"
-        "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/$action'})) OR (" +
-            "$($field):RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$roles} AND " +
-            "$($field):PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'} AND " +
-            "$($field):PrincipalId] ForAnyOfAnyValues:GuidEquals {$backup}))"
-    }
-    return $checks -join ' AND '
-}
 function Read-Delegation($target) {
     $rows = @(Read-ExactRbac $target.scope 'Role Based Access Control Administrator' $rbacAdminId)
     if ($rows.Count -gt 1 -or ($rows.Count -eq 1 -and
@@ -203,11 +190,7 @@ function Read-Delegation($target) {
     }
     return ($rows.Count -eq 1)
 }
-$reader = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
-$targets = @(
-    @{scope=$receipt.key_vault_resource_id;condition=Get-GrantCondition "4633458b-17de-408a-b874-0445c86b69e6, 21090545-7ca7-4776-b22c-e363652d74d2, $reader"},
-    @{scope=$receipt.storage_resource_id;condition=Get-GrantCondition "ba92f5b4-2d11-453d-a403-e96b0029c9fe, 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1, $reader"}
-)
+$targets = @(Get-ZspDelegations $receipt)
 foreach ($target in $targets) { $target.present = Read-Delegation $target }
 if ($DcrScope) {
     $existingMonitor = @(Read-ExactRbac $DcrScope 'Monitoring Metrics Publisher' '3913510d-42f4-4e42-8a64-420c390055eb')

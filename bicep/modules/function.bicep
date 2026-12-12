@@ -8,6 +8,7 @@ param projectName string
 
 @description('Azure region')
 param location string
+param legacyNames bool = false
 
 @description('Log Analytics Workspace ID for App Insights')
 param logAnalyticsWorkspaceId string
@@ -17,6 +18,7 @@ param tags object = {}
 
 // Generate unique suffix to ensure globally unique resource names
 var uniqueSuffix = uniqueString(resourceGroup().id)
+var storagePrefix = replace(projectName, '-', '')
 
 // Merge default tags
 var resourceTags = union({
@@ -27,7 +29,7 @@ var resourceTags = union({
 
 // Storage account for Function App (Flex Consumption requires blob containers)
 resource functionStorage 'Microsoft.Storage/storageAccounts@2023-01-01' = {
-  name: take('${replace(projectName, '-', '')}fn${uniqueSuffix}', 24)
+  name: legacyNames ? take('${storagePrefix}fn${uniqueSuffix}', 24) : '${take(storagePrefix, 9)}fn${uniqueSuffix}'
   location: location
   tags: resourceTags
   sku: {
@@ -165,6 +167,27 @@ resource hostStorageAssignments 'Microsoft.Authorization/roleAssignments@2022-04
     principalId: functionApp.identity.principalId
     principalType: 'ServicePrincipal'
   }
+}]
+
+resource functionAudit 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'zsp-function-audit'
+  scope: functionApp
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logs: [
+      {
+        category: 'FunctionAppLogs'
+        enabled: true
+      }
+    ]
+  }
+}
+
+// Persist precisely the host storage permissions created by this template.
+output hostStorageId string = functionStorage.id
+output hostRoleAssignments array = [for (roleId, index) in hostStorageRoles: {
+  role: roleId
+  id: hostStorageAssignments[index].id
 }]
 
 // Outputs
