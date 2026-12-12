@@ -7,9 +7,23 @@ Durable Functions cannot accept the corresponding revocation schedule.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
 import uuid
 from typing import Any
+
+
+class GrantDeadlineError(ValueError):
+    """No new access is allowed. Reconcile any previously committed grant."""
+
+
+def require_future_deadline(value: str) -> None:
+    try:
+        deadline = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise GrantDeadlineError("Invalid grant deadline") from exc
+    if deadline.tzinfo is None or deadline <= datetime.now(timezone.utc):
+        raise GrantDeadlineError("Expired or timezone-naive grant deadline")
 
 
 class RequestValidationError(ValueError):

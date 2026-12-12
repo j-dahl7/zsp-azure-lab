@@ -9,6 +9,7 @@ $appId = "$rg/providers/Microsoft.Web/sites/test-lab"
 $dceId = "$rg/providers/Microsoft.Insights/dataCollectionEndpoints/test-dce"
 $endpoint = 'https://test-dce.eastus-1.ingest.monitor.azure.com'
 $manifestPath = [IO.Path]::GetTempFileName()
+$principal = [guid]::NewGuid().ToString()
 $script:metadataFailure = $false
 $script:ownerMismatch = $false
 $script:hostMismatch = $false
@@ -25,7 +26,7 @@ function global:az {
     }
     if ($args[0] -eq 'resource' -and $args -contains $appId) {
         $hostname = if ($script:hostMismatch) { 'other.azurewebsites.net' } else { 'test-lab.azurewebsites.net' }
-        return (@{id=$appId; properties=@{defaultHostName=$hostname}} | ConvertTo-Json)
+        return (@{id=$appId; identity=@{principalId=$principal}; properties=@{defaultHostName=$hostname}} | ConvertTo-Json)
     }
     if ($args[0] -eq 'resource' -and $args -contains $dceId) {
         $liveEndpoint = if ($script:dceMismatch) { 'https://other.eastus-1.ingest.monitor.azure.com' } else { $endpoint }
@@ -40,6 +41,7 @@ function Assert-Fails([scriptblock]$Action) {
 }
 try {
     @{
+        function_app_id=$appId; function_app_principal_id=$principal
         schema_version=2; status='validated'; azure_owner_marker='nine-lives-zsp:azure:v1'
         deployment_id=$deployment; tenant_id=$tenant; subscription_id=$subscription
         resource_group_id=$rg; resource_group_name='test-rg'; project_name='test'
@@ -52,6 +54,11 @@ try {
         Assert-Fails { Get-OwnedFunctionOrigin $bad $appId $manifestPath }
         if ($script:calls -ne $before) { throw 'Invalid origin reached Azure metadata.' }
     }
+    Assert-Fails { Get-OwnedFunctionOrigin 'https://other.azurewebsites.net' ($appId.Replace('test-lab','other')) $manifestPath }
+    $saved = $principal
+    $principal = [guid]::NewGuid().ToString()
+    Assert-Fails { Get-OwnedFunctionOrigin $origin $appId $manifestPath }
+    $principal = $saved
     $script:hostMismatch = $true
     Assert-Fails { Get-OwnedFunctionOrigin $origin $appId $manifestPath }
     $script:hostMismatch = $false

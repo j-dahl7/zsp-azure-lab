@@ -52,6 +52,9 @@ param(
     [string]$ProjectName,
 
     [Parameter()]
+    [string]$ManifestPath = (Join-Path (Split-Path -Parent $PSScriptRoot) '.zsp-deployment.json'),
+
+    [Parameter()]
     [int]$MaxRetries = 10,
 
     [Parameter()]
@@ -86,6 +89,46 @@ function New-JsonBodyFile {
     [System.IO.File]::WriteAllText($f, $Json, [System.Text.Encoding]::UTF8)
     $script:_jsonTempFiles += $f
     return "@$f"
+}
+
+# A request with an unknown outcome stays pending, even if PowerShell is killed.
+# Never recover a write by searching for a matching display name.
+function Write-EntraJournal {
+    param([string]$Operation, [hashtable]$Ids)
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ManifestPath)
+    $record = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($record.schema_version -ne 2 -or $record.status -ne 'azure_deployed' -or
+        $record.project_name -cne $ProjectName -or $record.tenant_id -ine $tenantId -or
+        $record.provenance_marker -cne $provenanceMarker -or
+        $record.azure_owner_marker -cne 'nine-lives-zsp:azure:v1' -or
+        $record.subscription_id -ine $activeSubscription -or
+        $record.deployment_id -ine $journalDeployment -or
+        $record.attempt_id -ine $journalAttempt) {
+        throw 'Entra journal deployment context changed. Stop and reconcile.'
+    }
+    if ($null -eq $Ids) {
+        if ($record.entra_pending) { throw 'Unresolved Entra write. Manual reconciliation required.' }
+        $record.entra_pending = $Operation
+    }
+    else {
+        if ($record.entra_pending -cne $Operation) { throw 'Entra journal operation changed.' }
+        foreach ($key in $Ids.Keys) {
+            if ([string]$Ids[$key] -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+                ($record[$key] -and $record[$key] -ine $Ids[$key])) { throw 'Invalid or changed object ID in journal.' }
+            $record[$key] = [string]$Ids[$key]
+        }
+        $record.Remove('entra_pending')
+    }
+    $record.entra_partial = $true
+    $temp = "$path.tmp.$([guid]::NewGuid().ToString('N'))"
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Depth 6))
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    finally { $stream.Dispose() }
+    [IO.File]::Move($temp, $path, $true)
 }
 
 # Well-known directory role template IDs
@@ -370,7 +413,8 @@ function Assert-ZspGroupHasNoDirectMembers {
         --uri "https://graph.microsoft.com/v1.0/groups/${ObjectId}/members?`$select=id&`$top=1" `
         --output json 2>$null | ConvertFrom-Json
     $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 0 -or -not $membershipResponse) {
+    if ($exitCode -ne 0 -or $membershipResponse.value -isnot [array] -or
+        $membershipResponse.PSObject.Properties.Name -contains '@odata.nextLink') {
         throw "Unable to verify that privileged ZSP group '$DisplayName' ($ObjectId) has no direct members."
     }
 
@@ -548,6 +592,21 @@ if ($providedExpectedObjectIds.Count -eq $expectedObjectIds.Count) {
         -DisplayName $backupAppName
 }
 
+$journal = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
+$journalDeployment = [guid]::Parse($journal.deployment_id).ToString()
+$journalAttempt = [guid]::Parse($journal.attempt_id).ToString()
+$activeSubscription = (Invoke-ZspAzText @('account','show','--query','id','--output','tsv')).Trim()
+if ($journal.entra_partial -or $journal.entra_pending) { throw 'Reconcile prior Entra writes before retry.' }
+if ($existingIntuneGroup) {
+    # Preserve all previously verified IDs if a subsequent role write fails.
+    Write-EntraJournal 'record_verified_objects'
+    Write-EntraJournal 'record_verified_objects' @{
+        intune_admin_group_id=$intuneGroupId; security_reader_group_id=$securityGroupId
+        backup_app_object_id=$backupAppObjectId; backup_service_principal_app_id=$backupAppId
+        backup_service_principal_id=$backupSpObjectId
+    }
+}
+
 # Create or use the explicitly verified Intune Admins ZSP group.
 Write-Host "  Preparing $intuneGroupName group..." -ForegroundColor Cyan
 if ($existingIntuneGroup) {
@@ -563,6 +622,7 @@ else {
         isAssignableToRole = $true
     } | ConvertTo-Json -Compress
 
+    Write-EntraJournal 'intune_group'
     $intuneGroup = Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/groups" `
         --headers "Content-Type=application/json" `
@@ -573,6 +633,7 @@ else {
         throw "Failed to create Intune Admins group"
     }
     $intuneGroupId = $intuneGroup.id
+    Write-EntraJournal 'intune_group' @{intune_admin_group_id=$intuneGroupId}
     Write-Host "    Created: $intuneGroupId" -ForegroundColor Green
 
     # Wait for propagation
@@ -608,6 +669,7 @@ else {
         isAssignableToRole = $true
     } | ConvertTo-Json -Compress
 
+    Write-EntraJournal 'security_group'
     $securityGroup = Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/groups" `
         --headers "Content-Type=application/json" `
@@ -618,6 +680,7 @@ else {
         throw "Failed to create Security Reader group"
     }
     $securityGroupId = $securityGroup.id
+    Write-EntraJournal 'security_group' @{security_reader_group_id=$securityGroupId}
     Write-Host "    Created: $securityGroupId" -ForegroundColor Green
 
     # Wait for propagation
@@ -647,23 +710,28 @@ Assert-ZspGroupHasNoDirectMembers -ObjectId $securityGroupId -DisplayName $secur
 
 # Activate and assign Intune Administrator role
 Write-Host "  Activating Intune Administrator role..." -ForegroundColor Cyan
-$intuneRole = Invoke-ZspAz rest --method GET `
-    --uri "https://graph.microsoft.com/v1.0/directoryRoles?`$filter=roleTemplateId eq '$IntuneAdminRoleTemplateId'" `
-    --output json 2>$null | ConvertFrom-Json
+$intuneRole = Read-ZspGraphCollection "https://graph.microsoft.com/v1.0/directoryRoles?`$filter=roleTemplateId eq '$IntuneAdminRoleTemplateId'"
+if ($intuneRole.value.Count -gt 1 -or
+    ($intuneRole.value.Count -eq 1 -and ($intuneRole.value[0].roleTemplateId -ine $IntuneAdminRoleTemplateId -or
+        [string]$intuneRole.value[0].id -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'))) {
+    throw 'Unexpected directory role lookup result.'
+}
 
 if (-not $intuneRole.value -or $intuneRole.value.Count -eq 0) {
     # Activate the role
     $activateBody = @{ roleTemplateId = $IntuneAdminRoleTemplateId } | ConvertTo-Json -Compress
+    Write-EntraJournal 'activate_intune'
     $intuneRole = Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/directoryRoles" `
         --headers "Content-Type=application/json" `
         --body (New-JsonBodyFile $activateBody) `
         --output json 2>$null | ConvertFrom-Json
 
-    if (-not $intuneRole.id) {
+    if ($LASTEXITCODE -ne 0 -or -not $intuneRole.id) {
         throw "Failed to activate Intune Administrator role"
     }
     $intuneRoleId = $intuneRole.id
+    Write-EntraJournal 'activate_intune' @{intune_directory_role_id=$intuneRoleId}
     Write-Host "    Activated role: $intuneRoleId" -ForegroundColor Green
 }
 else {
@@ -673,9 +741,7 @@ else {
 
 # Assign group to Intune Administrator role
 Write-Host "  Assigning group to Intune Administrator role..." -ForegroundColor Cyan
-$existingIntuneMember = Invoke-ZspAz rest --method GET `
-    --uri "https://graph.microsoft.com/v1.0/directoryRoles/$intuneRoleId/members?`$select=id" `
-    --output json 2>$null | ConvertFrom-Json
+$existingIntuneMember = Read-ZspGraphCollection "https://graph.microsoft.com/v1.0/directoryRoles/$intuneRoleId/members?`$select=id"
 $intuneMemberLookupExitCode = $LASTEXITCODE
 $intuneMemberValueProperty = if ($existingIntuneMember) {
     $existingIntuneMember.PSObject.Properties['value']
@@ -698,6 +764,7 @@ $existingIntuneMember = @(
 )
 if ($existingIntuneMember.Count -eq 0) {
     $memberBody = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$intuneGroupId" } | ConvertTo-Json -Compress
+    Write-EntraJournal 'assign_intune'
     Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/directoryRoles/$intuneRoleId/members/`$ref" `
         --headers "Content-Type=application/json" `
@@ -707,6 +774,7 @@ if ($existingIntuneMember.Count -eq 0) {
     if ($intuneMemberAssignmentExitCode -ne 0) {
         throw "Failed to assign the Intune Administrator group to its directory role."
     }
+    Write-EntraJournal 'assign_intune' @{intune_directory_role_id=$intuneRoleId}
     Write-Host "    Assignment created" -ForegroundColor Green
 }
 else {
@@ -715,23 +783,28 @@ else {
 
 # Activate and assign Security Reader role
 Write-Host "  Activating Security Reader role..." -ForegroundColor Cyan
-$securityRole = Invoke-ZspAz rest --method GET `
-    --uri "https://graph.microsoft.com/v1.0/directoryRoles?`$filter=roleTemplateId eq '$SecurityReaderRoleTemplateId'" `
-    --output json 2>$null | ConvertFrom-Json
+$securityRole = Read-ZspGraphCollection "https://graph.microsoft.com/v1.0/directoryRoles?`$filter=roleTemplateId eq '$SecurityReaderRoleTemplateId'"
+if ($securityRole.value.Count -gt 1 -or
+    ($securityRole.value.Count -eq 1 -and ($securityRole.value[0].roleTemplateId -ine $SecurityReaderRoleTemplateId -or
+        [string]$securityRole.value[0].id -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'))) {
+    throw 'Unexpected directory role lookup result.'
+}
 
 if (-not $securityRole.value -or $securityRole.value.Count -eq 0) {
     # Activate the role
     $activateBody = @{ roleTemplateId = $SecurityReaderRoleTemplateId } | ConvertTo-Json -Compress
+    Write-EntraJournal 'activate_security'
     $securityRole = Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/directoryRoles" `
         --headers "Content-Type=application/json" `
         --body (New-JsonBodyFile $activateBody) `
         --output json 2>$null | ConvertFrom-Json
 
-    if (-not $securityRole.id) {
+    if ($LASTEXITCODE -ne 0 -or -not $securityRole.id) {
         throw "Failed to activate Security Reader role"
     }
     $securityRoleId = $securityRole.id
+    Write-EntraJournal 'activate_security' @{security_directory_role_id=$securityRoleId}
     Write-Host "    Activated role: $securityRoleId" -ForegroundColor Green
 }
 else {
@@ -741,9 +814,7 @@ else {
 
 # Assign group to Security Reader role
 Write-Host "  Assigning group to Security Reader role..." -ForegroundColor Cyan
-$existingSecurityMember = Invoke-ZspAz rest --method GET `
-    --uri "https://graph.microsoft.com/v1.0/directoryRoles/$securityRoleId/members?`$select=id" `
-    --output json 2>$null | ConvertFrom-Json
+$existingSecurityMember = Read-ZspGraphCollection "https://graph.microsoft.com/v1.0/directoryRoles/$securityRoleId/members?`$select=id"
 $securityMemberLookupExitCode = $LASTEXITCODE
 $securityMemberValueProperty = if ($existingSecurityMember) {
     $existingSecurityMember.PSObject.Properties['value']
@@ -766,6 +837,7 @@ $existingSecurityMember = @(
 )
 if ($existingSecurityMember.Count -eq 0) {
     $memberBody = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$securityGroupId" } | ConvertTo-Json -Compress
+    Write-EntraJournal 'assign_security'
     Invoke-ZspAz rest --method POST `
         --uri "https://graph.microsoft.com/v1.0/directoryRoles/$securityRoleId/members/`$ref" `
         --headers "Content-Type=application/json" `
@@ -775,6 +847,7 @@ if ($existingSecurityMember.Count -eq 0) {
     if ($securityMemberAssignmentExitCode -ne 0) {
         throw "Failed to assign the Security Reader group to its directory role."
     }
+    Write-EntraJournal 'assign_security' @{security_directory_role_id=$securityRoleId}
     Write-Host "    Assignment created" -ForegroundColor Green
 }
 else {
@@ -798,6 +871,7 @@ else {
         tags = @($provenanceTag)
     } | ConvertTo-Json -Depth 4 -Compress
 
+    Write-EntraJournal 'application'
     $backupApp = Invoke-ZspAz rest --method POST `
         --uri 'https://graph.microsoft.com/v1.0/applications' `
         --headers 'Content-Type=application/json' `
@@ -809,6 +883,7 @@ else {
     }
     $backupAppObjectId = [string]$backupApp.id
     $backupAppId = [string]$backupApp.appId
+    Write-EntraJournal 'application' @{backup_app_object_id=$backupAppObjectId; backup_service_principal_app_id=$backupAppId}
     Write-Host "    Created application object: $backupAppObjectId" -ForegroundColor Green
     Write-Host "    Created application/client ID: $backupAppId" -ForegroundColor Green
 
@@ -845,6 +920,7 @@ else {
     # Only appId is required. Provenance is established by the immutable appId
     # link to the application object verified above.
     $servicePrincipalBody = @{ appId = $backupAppId } | ConvertTo-Json -Compress
+    Write-EntraJournal 'principal'
     $backupSp = Invoke-ZspAz rest --method POST `
         --uri 'https://graph.microsoft.com/v1.0/servicePrincipals' `
         --headers 'Content-Type=application/json' `
@@ -855,6 +931,7 @@ else {
         throw "Failed to create backup service principal"
     }
     $backupSpObjectId = [string]$backupSp.id
+    Write-EntraJournal 'principal' @{backup_service_principal_id=$backupSpObjectId}
     Write-Host "    Created SP: $backupSpObjectId" -ForegroundColor Green
 
     # Wait for SP to propagate

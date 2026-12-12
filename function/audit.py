@@ -295,7 +295,7 @@ def evaluate_unrevoked_expired_grants(
     events = list(events)
     cutoff = now.timestamp() - (grace_minutes * 60)
     exact_revocations = {
-        (str(event.get("LifecycleId", "")), str(event.get("EntitlementId", "")))
+        (str(event.get("LifecycleId") or ""), str(event.get("EntitlementId") or ""))
         for event in events
         if event.get("EventType") == "AccessRevoke"
         and event.get("Result") == "Success"
@@ -318,8 +318,8 @@ def evaluate_unrevoked_expired_grants(
         if expiry.tzinfo is None or expiry.timestamp() >= cutoff:
             continue
 
-        lifecycle_id = str(event.get("LifecycleId", ""))
-        entitlement_id = str(event.get("EntitlementId", ""))
+        lifecycle_id = str(event.get("LifecycleId") or "")
+        entitlement_id = str(event.get("EntitlementId") or "")
         finding = dict(event)
         if not lifecycle_id or not entitlement_id:
             finding["CorrelationStatus"] = "LegacyUncorrelated"
