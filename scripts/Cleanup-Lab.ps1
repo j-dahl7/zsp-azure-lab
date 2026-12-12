@@ -364,6 +364,13 @@ if ($WhatIfPreference) {
     return
 }
 
+# A complete deployment can retain tenant-wide privileges even after the
+# backup app and both groups disappear. Keep exact access evidence available.
+$configured = $manifest.function_app_principal_id -or $manifest.status -in @(
+    'identities_configured','deployed_unvalidated','validated')
+if ($configured -and $resourceGroupExists) {
+    & "$PSScriptRoot/Retire-GatewayPermissions.ps1" -ConfirmProject $ConfirmProject -ManifestPath $ManifestPath -VerifyOnly
+}
 $deleteDeclined = $false
 foreach ($target in $targets) {
     if ($PSCmdlet.ShouldProcess("$($target.Type) $($target.Id)", 'Delete exact provenance-verified Entra object')) {
@@ -406,6 +413,10 @@ if ($resourceGroupExists) {
     return
 }
 
+if ($configured) {
+    Write-Warning 'Group and Entra objects absent. Receipt retained for independent confirmation of gateway permissions, evidence retention and charges.'
+    return
+}
 if ($PSCmdlet.ShouldProcess($ManifestPath, 'Remove manifest after every recorded resource is confirmed absent')) {
     Remove-Item -LiteralPath $ManifestPath -Force
     Write-Host 'Cleanup completed: every manifest-recorded resource is absent and the manifest was removed.' -ForegroundColor Green

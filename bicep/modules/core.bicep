@@ -8,6 +8,8 @@ param projectName string
 
 @description('Azure region')
 param location string
+param logAnalyticsWorkspaceId string
+param legacyNames bool = false
 
 // Retained for deployment-input compatibility; no standing data-plane role is created.
 @description('Legacy deployer input; no Key Vault Administrator grant is created')
@@ -19,6 +21,11 @@ param tags object = {}
 
 // Generate unique suffix to ensure globally unique resource names
 var uniqueSuffix = uniqueString(resourceGroup().id)
+// Keep the complete 13-character suffix on new resources. Avoid adjoining
+// hyphens in a Key Vault name if the cut falls on a separator.
+var prefix = take(projectName, 8)
+var vaultPrefix = endsWith(prefix, '-') ? take(prefix, 7) : prefix
+var storagePrefix = replace(projectName, '-', '')
 
 // Merge default tags with provided tags
 var resourceTags = union({
@@ -29,7 +36,7 @@ var resourceTags = union({
 
 // Key Vault - Target resource for NHI demo
 resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' = {
-  name: take('${projectName}-kv${uniqueSuffix}', 24)
+  name: legacyNames ? '${projectName}-kv${take(uniqueSuffix, 21 - length(projectName))}' : '${vaultPrefix}-kv${uniqueSuffix}'
   location: location
   tags: resourceTags
   properties: {
@@ -40,6 +47,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2026-02-01' = {
     tenantId: subscription().tenantId
     enableRbacAuthorization: true
     enableSoftDelete: true
+    enablePurgeProtection: true
     softDeleteRetentionInDays: 7
   }
 }
@@ -55,7 +63,7 @@ resource demoSecret 'Microsoft.KeyVault/vaults/secrets@2026-02-01' = {
 
 // Storage Account - Target resource for NHI demo
 resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
-  name: take('${replace(projectName, '-', '')}sa${uniqueSuffix}', 24)
+  name: legacyNames ? take('${storagePrefix}sa${uniqueSuffix}', 24) : '${take(storagePrefix, 9)}sa${uniqueSuffix}'
   location: location
   tags: resourceTags
   sku: {
@@ -82,6 +90,33 @@ resource backupContainer 'Microsoft.Storage/storageAccounts/blobServices/contain
   name: 'backups'
   properties: {
     publicAccess: 'None'
+  }
+}
+
+resource vaultAudit 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'zsp-vault-audit'
+  scope: keyVault
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logs: [
+      {
+        category: 'AuditEvent'
+        enabled: true
+      }
+    ]
+  }
+}
+
+resource blobAudit 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'zsp-blob-audit'
+  scope: blobService
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [for category in ['StorageRead', 'StorageWrite', 'StorageDelete']: {
+      category: category
+      enabled: true
+    }]
   }
 }
 
