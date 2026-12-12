@@ -33,6 +33,15 @@ class CleanupContractTests(unittest.TestCase):
         self.assertNotIn("az ad group delete --group", source)
         self.assertNotIn("--display-name", source)
 
+    def test_graph_lookup_preserves_query_delimiter(self):
+        source = CLEANUP_SCRIPT.read_text(encoding="utf-8-sig")
+        # Without braces PowerShell parses the question mark as part of the variable.
+        self.assertIn(
+            '--url "https://graph.microsoft.com/v1.0/${EntitySet}?'
+            '`$filter=$encodedFilter&`$select=$encodedSelect"',
+            source,
+        )
+
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not available")
     def test_cleanup_script_parses(self):
         command = (

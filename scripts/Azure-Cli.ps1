@@ -109,3 +109,34 @@ function Invoke-ZspAz {
         Write-Warning $_.Exception.Message
     }
 }
+
+function Read-ZspGraphCollection {
+    param([Parameter(Mandatory)][string]$Url)
+    $first = [uri]$Url
+    $seen = @{}
+    $items = [Collections.Generic.List[object]]::new()
+    do {
+        $pageUri = [uri]$Url
+        if ($pageUri.Scheme -cne 'https' -or $pageUri.Host -cne 'graph.microsoft.com' -or
+            $pageUri.Port -ne 443 -or $pageUri.UserInfo -or $pageUri.Fragment -or
+            $pageUri.AbsolutePath -cne $first.AbsolutePath -or
+            $seen.ContainsKey($Url) -or $seen.Count -ge 100) {
+            throw 'Invalid or unbounded Microsoft Graph pagination.'
+        }
+        $seen[$Url] = $true
+        $raw = Invoke-ZspAzText -Arguments @('rest','--method','GET','--uri',$Url,'--output','json')
+        $page = $raw | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if ($page -isnot [pscustomobject] -or $page.value -isnot [array]) {
+            throw 'Expected a Microsoft Graph collection.'
+        }
+        foreach ($row in $page.value) {
+            if ($row -isnot [pscustomobject] -or $row.id -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($row.id)) { throw 'Invalid Graph row.' }
+            $items.Add($row)
+        }
+        if ($page.PSObject.Properties.Name -notcontains '@odata.nextLink') { break }
+        $Url = $page.'@odata.nextLink'
+        if ([string]::IsNullOrWhiteSpace($Url)) { throw 'Missing Graph continuation link.' }
+    } while ($true)
+    return [pscustomobject]@{ value=$items.ToArray() }
+}

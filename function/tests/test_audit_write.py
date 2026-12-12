@@ -291,6 +291,13 @@ class AuditWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(findings[0]["Role"], "Contributor")
         self.assertEqual(findings[0]["CorrelationStatus"], "Exact")
 
+    def test_null_ids_never_merge_legacy_findings(self):
+        event = {"EventType": "AccessGrant", "Result": "Success", "LifecycleId": None,
+                 "EntitlementId": None, "ExpiresAt": "2026-07-10T18:00:00Z"}
+        findings = audit.evaluate_unrevoked_expired_grants(
+            [event, dict(event)], now=datetime(2026, 7, 10, 20, 0, tzinfo=timezone.utc))
+        self.assertEqual([r["CorrelationStatus"] for r in findings], ["LegacyUncorrelated"] * 2)
+
     def test_legacy_rows_are_review_items_not_heuristically_correlated(self):
         events = [
             {

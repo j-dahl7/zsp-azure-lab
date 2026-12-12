@@ -40,7 +40,9 @@ function Get-OwnedFunctionOrigin {
         throw 'Function credential destination does not match the deployment manifest and active Azure account.'
     }
     $expectedPrefix = [regex]::Escape([string]$manifest.resource_group_id) + '/providers/Microsoft.Web/sites/'
-    if ($FunctionAppResourceId -notmatch "^${expectedPrefix}[a-zA-Z0-9-]+$") {
+    if ($manifest.function_app_id -ine $FunctionAppResourceId -or
+        [string]$manifest.function_app_principal_id -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+        $FunctionAppResourceId -notmatch "^${expectedPrefix}[a-zA-Z0-9-]+$") {
         throw 'Function resource ID is outside the manifest-owned resource group.'
     }
     $group = Read-AzureMetadata @('group', 'show', '--name', [string]$manifest.resource_group_name)
@@ -49,7 +51,8 @@ function Get-OwnedFunctionOrigin {
         throw 'Live resource-group ownership differs from the deployment manifest.'
     }
     $app = Read-AzureMetadata @('resource', 'show', '--ids', $FunctionAppResourceId, '--api-version', '2023-12-01')
-    if ($app.id -ine $FunctionAppResourceId -or -not $app.properties.defaultHostName) {
+    if ($app.id -ine $FunctionAppResourceId -or
+        $app.identity.principalId -ine $manifest.function_app_principal_id -or -not $app.properties.defaultHostName) {
         throw 'The exact Function resource hostname could not be verified.'
     }
     $liveOrigin = Get-StrictHttpsOrigin ('https://' + $app.properties.defaultHostName) '^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.azurewebsites\.net$'
