@@ -131,6 +131,15 @@ function Write-EntraJournal {
     [IO.File]::Move($temp, $path, $true)
 }
 
+# An explicit Graph rejection proves that nothing was written, so cleanup and a
+# rerun may follow. Every other failure keeps its pending marker.
+function Clear-RejectedEntraWrite {
+    param([Parameter(Mandatory)][string]$Operation)
+    if ($script:ZspLastCliError -and $script:ZspLastCliError.Data['DefinitiveRejection'] -eq $true) {
+        Write-EntraJournal $Operation @{}
+    }
+}
+
 # Well-known directory role template IDs
 $IntuneAdminRoleTemplateId = '3a2c62db-5318-420d-8d74-23affee5d9d5'
 $SecurityReaderRoleTemplateId = '5d6b6bb7-de71-4623-b4af-96380a352509'
@@ -630,6 +639,7 @@ else {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $intuneGroup.id) {
+        Clear-RejectedEntraWrite 'intune_group'
         throw "Failed to create Intune Admins group"
     }
     $intuneGroupId = $intuneGroup.id
@@ -677,6 +687,7 @@ else {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $securityGroup.id) {
+        Clear-RejectedEntraWrite 'security_group'
         throw "Failed to create Security Reader group"
     }
     $securityGroupId = $securityGroup.id
@@ -728,6 +739,7 @@ if (-not $intuneRole.value -or $intuneRole.value.Count -eq 0) {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $intuneRole.id) {
+        Clear-RejectedEntraWrite 'activate_intune'
         throw "Failed to activate Intune Administrator role"
     }
     $intuneRoleId = $intuneRole.id
@@ -772,6 +784,7 @@ if ($existingIntuneMember.Count -eq 0) {
         --output none 2>$null
     $intuneMemberAssignmentExitCode = $LASTEXITCODE
     if ($intuneMemberAssignmentExitCode -ne 0) {
+        Clear-RejectedEntraWrite 'assign_intune'
         throw "Failed to assign the Intune Administrator group to its directory role."
     }
     Write-EntraJournal 'assign_intune' @{intune_directory_role_id=$intuneRoleId}
@@ -801,6 +814,7 @@ if (-not $securityRole.value -or $securityRole.value.Count -eq 0) {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $securityRole.id) {
+        Clear-RejectedEntraWrite 'activate_security'
         throw "Failed to activate Security Reader role"
     }
     $securityRoleId = $securityRole.id
@@ -845,6 +859,7 @@ if ($existingSecurityMember.Count -eq 0) {
         --output none 2>$null
     $securityMemberAssignmentExitCode = $LASTEXITCODE
     if ($securityMemberAssignmentExitCode -ne 0) {
+        Clear-RejectedEntraWrite 'assign_security'
         throw "Failed to assign the Security Reader group to its directory role."
     }
     Write-EntraJournal 'assign_security' @{security_directory_role_id=$securityRoleId}
@@ -879,6 +894,7 @@ else {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $backupApp.id -or -not $backupApp.appId) {
+        Clear-RejectedEntraWrite 'application'
         throw "Failed to create backup application"
     }
     $backupAppObjectId = [string]$backupApp.id
@@ -928,6 +944,7 @@ else {
         --output json 2>$null | ConvertFrom-Json
 
     if ($LASTEXITCODE -ne 0 -or -not $backupSp.id) {
+        Clear-RejectedEntraWrite 'principal'
         throw "Failed to create backup service principal"
     }
     $backupSpObjectId = [string]$backupSp.id
