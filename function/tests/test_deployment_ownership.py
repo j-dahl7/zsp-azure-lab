@@ -364,7 +364,12 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                 if args[:1] == ["version"]:
                     print(json.dumps({"azure-cli": "mock"}))
                 elif args[:2] == ["account", "show"]:
-                    print(json.dumps({"id": subscription, "tenantId": tenant, "name": "Mock Subscription"}))
+                    account = {"id": subscription, "tenantId": tenant, "name": "Mock Subscription"}
+                    print(account[option("--query")] if "--query" in args else json.dumps(account))
+                elif args[:1] == ["ad"] and args[2:3] == ["list"]:
+                    print("[]")
+                elif args[:3] == ["ad", "group", "show"]:
+                    sys.exit(3)  # the new group has not replicated yet
                 elif args[:3] == ["ad", "signed-in-user", "show"]:
                     print("33333333-3333-4333-8333-333333333333")
                 elif args[:2] == ["resource", "show"]:
@@ -436,6 +441,16 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
                         print(json.dumps({"properties": {"immutableId": "dcr-mock"}}))
                     elif method == "PUT":
                         pass
+                    elif method == "POST" and url == "https://graph.microsoft.com/v1.0/groups":
+                        failure = os.environ.get("MOCK_GROUP_WRITE_ERROR")
+                        if failure:
+                            print(failure, file=sys.stderr)
+                            sys.exit(1)
+                        body = json.loads(Path(option("--body")[1:]).read_text(encoding="utf-8-sig"))
+                        state["entra_group"] = {"id": "77777777-7777-4777-8777-777777777777",
+                                                "displayName": body["displayName"], "description": body["description"]}
+                        save()
+                        print(json.dumps(state["entra_group"]))
                     elif method == "GET" and url.startswith("https://management.azure.com/"):
                         rid = url.split("management.azure.com", 1)[1].split("?")[0]
                         workspace = f"/subscriptions/{subscription}/resourceGroups/zsp-lab-rg/providers/Microsoft.OperationalInsights/workspaces/zsp-lab-logs"
@@ -661,7 +676,15 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
         self.assertEqual(cleanup.returncode, 0, cleanup.stderr + cleanup.stdout)
         self.assertNotIn("entra_group", self._state())
         self.assertTrue(self._state()["rg_exists"])
-        self.assertEqual(self.manifest_path.read_bytes(), receipt)
+        # The finished journal is archived unchanged, then cleared for a rerun.
+        archives = list(self.root.glob(".zsp-deployment.json.retired.*"))
+        self.assertEqual([path.read_bytes() for path in archives], [receipt])
+        cleared = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.assertNotIn("entra_partial", cleared)
+        self.assertNotIn("intune_admin_group_id", cleared)
+        rerun = self._deploy_azure()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr + rerun.stdout)
+        receipt = self.manifest_path.read_bytes()
         self.assertIn("billable resources remain", plain_process_output(cleanup))
         self.assertFalse(any(call[:2] == ["group", "delete"] for call in self._calls()))
 
@@ -675,6 +698,68 @@ class ZspPowerShellRuntimeTests(unittest.TestCase):
         self.assertEqual(verify.returncode, 0, verify.stderr + verify.stdout)
         self.assertFalse(self.manifest_path.exists())
         self.assertFalse(any(call[:2] == ["group", "delete"] for call in self._calls()))
+
+    def _manifest(self) -> dict:
+        return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+
+    def _interrupt_entra_setup(self, **extra_env: str) -> None:
+        deployed = self._deploy_azure()
+        self.assertEqual(deployed.returncode, 0, deployed.stderr + deployed.stdout)
+        setup = self._run_pwsh(
+            LAB_ROOT / "scripts" / "Setup-EntraID.ps1", "-ProjectName", PROJECT,
+            "-ManifestPath", str(self.manifest_path), "-MaxRetries", "1", "-RetryDelaySeconds", "0", **extra_env,
+        )
+        self.assertNotEqual(setup.returncode, 0)
+        self.assertTrue(self._manifest()["entra_partial"])
+        refused = self._deploy_azure()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Unfinished Entra setup", plain_process_output(refused))
+
+    def _clean_entra(self) -> subprocess.CompletedProcess:
+        return self._run_pwsh(
+            CLEANUP, "-ConfirmProject", PROJECT, "-ManifestPath", str(self.manifest_path), "-Confirm:$false",
+        )
+
+    def test_interrupted_entra_setup_can_be_cleaned_up_and_rerun(self) -> None:
+        rejected = 'Forbidden({"error":{"code":"Authorization_RequestDenied","message":"private-body"}})'
+        for label, extra_env in (("slow replication", {}), ("rejected write", {"MOCK_GROUP_WRITE_ERROR": rejected})):
+            with self.subTest(label):
+                self._write_state(rg_exists=False)
+                self.manifest_path.unlink(missing_ok=True)
+                self._interrupt_entra_setup(**extra_env)
+                self.assertNotIn("entra_pending", self._manifest())
+                self.assertEqual("intune_admin_group_id" in self._manifest(), not extra_env)
+                cleanup = self._clean_entra()
+                self.assertEqual(cleanup.returncode, 0, cleanup.stderr + cleanup.stdout)
+                self.assertNotIn("entra_group", self._state())
+                self.assertNotIn("entra_partial", self._manifest())
+                rerun = self._deploy_azure()
+                self.assertEqual(rerun.returncode, 0, rerun.stderr + rerun.stdout)
+
+    def test_cleanup_reports_a_recorded_group_that_the_lookup_does_not_show_yet(self) -> None:
+        self._interrupt_entra_setup()
+        state = self._state()
+        hidden = state.pop("entra_group")
+        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+        cleanup = self._clean_entra()
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr + cleanup.stdout)
+        self.assertIn("1 recorded object(s) were not found and not deleted", plain_process_output(cleanup))
+        # The archived receipt still names the group, so a second cleanup can delete it.
+        self.state_path.write_text(json.dumps({**self._state(), "entra_group": hidden}), encoding="utf-8")
+        archive, = self.root.glob(".zsp-deployment.json.retired.*")
+        again = self._run_pwsh(CLEANUP, "-ConfirmProject", PROJECT, "-ManifestPath", str(archive), "-Confirm:$false")
+        self.assertEqual(again.returncode, 0, again.stderr + again.stdout)
+        self.assertNotIn("entra_group", self._state())
+        self.assertNotIn("were not found", plain_process_output(again))
+
+    def test_unknown_entra_write_outcome_stays_pending(self) -> None:
+        self._interrupt_entra_setup(MOCK_GROUP_WRITE_ERROR="connection timeout")
+        self.assertEqual(self._manifest()["entra_pending"], "intune_group")
+        receipt = self.manifest_path.read_bytes()
+        cleanup = self._clean_entra()
+        self.assertNotEqual(cleanup.returncode, 0)
+        self.assertIn("Entra write outcome unknown", plain_process_output(cleanup))
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
 
     def test_smoke_matches_the_full_role_assignment_resource_id(self) -> None:
         assignment_name = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"

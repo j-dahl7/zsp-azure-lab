@@ -32,3 +32,4 @@ Thumbs.db
 credentials.json
 .zsp-deployment.json
 .zsp-deployment.json.tmp.*
+.zsp-deployment.json.retired.*

@@ -407,6 +407,23 @@ if ($targets.Count -gt 0) {
     }
 }
 
+if ($resourceGroupExists -and $manifest.entra_partial -and -not $configured) {
+    # The recorded objects are gone, so a rerun may create new ones. A directory
+    # lookup can lag behind a recent write: archive the exact IDs first.
+    $archivePath = "$ManifestPath.retired.$([guid]::NewGuid().ToString('N'))"
+    Copy-Item -LiteralPath $ManifestPath -Destination $archivePath
+    foreach ($field in $entraFields + 'entra_partial') { $manifest.PSObject.Properties.Remove($field) }
+    $temporaryPath = "$ManifestPath.tmp.$PID.$([guid]::NewGuid().ToString('N'))"
+    [System.IO.File]::WriteAllText($temporaryPath, ($manifest | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temporaryPath -Destination $ManifestPath -Force
+    Write-Host "Unfinished Entra setup cleared. The previous receipt is archived at $archivePath. Rerun Deploy-Lab.ps1 with the same project name." -ForegroundColor Yellow
+    # An application is recorded with two IDs, so four or five fields name three or four objects.
+    $missingCount = $presentEntraFieldCount - [int]($presentEntraFieldCount -ge 4) - $targets.Count
+    if ($missingCount -gt 0) {
+        Write-Warning "$missingCount recorded object(s) were not found and not deleted. A new object can take minutes to appear. Before you rerun the deployment, wait and run this cleanup again with -ManifestPath '$archivePath'."
+    }
+}
+
 if ($resourceGroupExists) {
     Write-Warning 'Exact Entra cleanup completed. Check whether the Function managed identity, tenant-wide Graph grants (including Tier 0 role-management rights), Azure RBAC and billable resources remain. Automatic resource-group deletion is disabled.'
     Write-Host 'The owner-tagged Azure resource group and recovery manifest were retained.' -ForegroundColor Yellow
