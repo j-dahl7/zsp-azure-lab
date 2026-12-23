@@ -80,6 +80,9 @@ function Invoke-ZspAzText {
         $errorCode = if ($providerCode) { " ($providerCode)" } else { '' }
         $failure = [System.InvalidOperationException]::new("Azure CLI command failed with exit code $exitCode$errorCode.")
         $failure.Data['AzureCliExitCode'] = $exitCode
+        # Only an explicit provider rejection proves that nothing was written.
+        $failure.Data['DefinitiveRejection'] = $isNotFound -or
+            ($reason -in @('Bad Request', 'Unauthorized', 'Forbidden') -and [bool]$providerCode)
         $failure.Data['AzureCliRetryable'] = $providerCode -in @('TooManyRequests', 'Throttled', 'ServiceUnavailable', 'InternalServerError', 'GatewayTimeout', 'PrincipalNotFound', 'Request_ResourceNotFound') -or $reason -in @('Too Many Requests', 'Internal Server Error', 'Service Unavailable', 'Gateway Timeout')
         throw $failure
     }
